@@ -1,5 +1,5 @@
 import { createContext, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
-import * as authApi from '../api/auth.ts';
+import * as authApi from '../services/auth.ts';
 import { clearStoredSession, getStoredSession, saveStoredSession } from '../lib/storage.ts';
 import type { User } from '../types/index.ts';
 

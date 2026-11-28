@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { getMenu, getPosData, openTable, addRound, markProvisional, moveTable, adjustOrderLine, payTable } from '../../../api/tabs.ts';
+import { getMenu, getPosData, openTable, addRound, markProvisional, moveTable, adjustOrderLine, payTable } from '../../../services/tabs.ts';
 import { formatMoney } from '../../../lib/format.ts';
 import { can } from '../../../lib/permissions.ts';
 import { useAuth } from '../../../hooks/use-auth.ts';
