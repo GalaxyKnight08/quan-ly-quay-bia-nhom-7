@@ -7,6 +7,7 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
   const [taps, setTaps] = useState<TapInfo[]>([]);
   const [availableKegs, setAvailableKegs] = useState<AvailableKeg[]>([]);
   const [loading, setLoading] = useState(true);
+  const [warnTap, setWarnTap] = useState<TapInfo | null>(null);
   const [confirmTap, setConfirmTap] = useState<TapInfo | null>(null);
   const [selectedKegId, setSelectedKegId] = useState('');
   const [busy, setBusy] = useState(false);
@@ -27,10 +28,18 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
 
   const isBelowNinetyPercent = (tap: TapInfo) => Boolean(tap.kegCode) && tap.soldMl / (tap.capacityMl || 1) < 0.9;
 
-  const openReplaceDialog = (tap: TapInfo) => {
+  const proceedToReplaceDialog = (tap: TapInfo) => {
     const matching = availableKegs.filter((keg) => !tap.beerName || keg.beerName === tap.beerName);
     setSelectedKegId(matching[0] ? String(matching[0].id) : '');
     setConfirmTap(tap);
+  };
+
+  const openReplaceDialog = (tap: TapInfo) => {
+    if (isBelowNinetyPercent(tap)) {
+      setWarnTap(tap);
+      return;
+    }
+    proceedToReplaceDialog(tap);
   };
 
   const replaceTap = async () => {
@@ -80,6 +89,24 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
         })}
       </div>
     )}
+    {warnTap && <Modal title="Cảnh báo chưa đủ 90%" onClose={() => setWarnTap(null)}>
+      <div className="modal-body">
+        <p className="feature-note" role="alert">
+          Keg <strong>{warnTap.kegCode}</strong> trên <strong>{warnTap.name}</strong> mới dùng{' '}
+          <strong>{Math.round((warnTap.soldMl / (warnTap.capacityMl || 1)) * 100)}%</strong> (chưa đủ 90%).
+          Phần bia còn lại sẽ được tính là hao hụt.
+        </p>
+        <p className="form-hint">Bạn vẫn có thể tiếp tục chọn keg mới nếu chắc chắn muốn thay.</p>
+      </div>
+      <footer className="modal-footer">
+        <button className="button-secondary" type="button" onClick={() => setWarnTap(null)}>Hủy</button>
+        <button className="button-primary" type="button" onClick={() => {
+          const target = warnTap;
+          setWarnTap(null);
+          proceedToReplaceDialog(target);
+        }}>Tiếp tục thay</button>
+      </footer>
+    </Modal>}
     {confirmTap && <Modal title="Chọn keg thay mới" onClose={() => setConfirmTap(null)}>
       <div className="modal-body">
         <p><strong>{confirmTap.name}</strong> đang dùng {confirmTap.kegCode ?? 'chưa gắn keg'}. Chỉ hiển thị keg cùng loại bia còn trong kho.</p>
