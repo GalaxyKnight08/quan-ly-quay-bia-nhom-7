@@ -24,7 +24,7 @@ export function DashboardPage() {
   const { user } = useAuth();
   const [data, setData] = useState<PosData | null>(null);
   const [menuItems, setMenuItems] = useState<MenuItem[]>([]);
-  const [areaId, setAreaId] = useState('inside');
+  const [areaId, setAreaId] = useState('');
   const [activeView, setActiveView] = useState(can(user, 'reports:today') ? 'reports' : 'tables');
   const [selectedTableId, setSelectedTableId] = useState<number | null>(null);
   const [paymentTableId, setPaymentTableId] = useState<number | null>(null);
@@ -68,7 +68,8 @@ export function DashboardPage() {
     return () => window.clearTimeout(timeout);
   }, [toast]);
 
-  const tables = useMemo(() => (data?.tables ?? []).filter((table) => table.areaId === areaId), [areaId, data?.tables]);
+  const activeAreaId = data?.areas.some((area) => area.id === areaId) ? areaId : (data?.areas[0]?.id ?? '');
+  const tables = useMemo(() => (data?.tables ?? []).filter((table) => table.areaId === activeAreaId), [activeAreaId, data?.tables]);
   const allTables = data?.tables ?? [];
   const occupiedCount = allTables.filter((table) => table.status !== 'empty').length;
   const provisionalTotal = allTables.filter((table) => table.status === 'provisional').reduce((sum, table) => sum + table.total, 0);
@@ -181,7 +182,7 @@ export function DashboardPage() {
           <section className="panel floor-panel">
             <header className="floor-toolbar">
               <div className="area-tabs" role="tablist" aria-label="Chọn khu vực">
-                {data.areas.map((area) => <button key={area.id} type="button" role="tab" aria-selected={areaId === area.id} className={`area-tab${areaId === area.id ? ' is-active' : ''}`} onClick={() => setAreaId(area.id)}>{area.name}<span>{area.count}</span></button>)}
+                {data.areas.map((area) => <button key={area.id} type="button" role="tab" aria-selected={activeAreaId === area.id} className={`area-tab${activeAreaId === area.id ? ' is-active' : ''}`} onClick={() => setAreaId(area.id)}>{area.name}<span>{area.count}</span></button>)}
               </div>
               <div className="floor-legend" aria-label="Chú thích trạng thái">
                 <span><i className="table-state-dot empty" />Trống</span><span><i className="table-state-dot occupied" />Đang ngồi</span><span><i className="table-state-dot provisional" />Tạm tính</span>

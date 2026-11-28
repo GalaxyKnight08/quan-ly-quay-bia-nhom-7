@@ -1,9 +1,10 @@
+import bcrypt from 'bcryptjs';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { ensureSchema, getSql } from './_db.js';
+import { getSql } from './_db.js';
 import { signToken, verifyToken } from './_auth.js';
 
-function sendError(res: VercelResponse, status: number, code: string, message: string) {
-  return res.status(status).json({ error: { code, message } });
+function sendError(res: VercelResponse, status: number, code: string, message: string, details?: unknown) {
+  return res.status(status).json({ error: { code, message, ...(details !== undefined ? { details } : {}) } });
 }
 
 function getRoutePath(req: VercelRequest): string {
@@ -30,58 +31,87 @@ function parseRequestBody(req: VercelRequest): Record<string, any> {
   return {};
 }
 
-async function recalcTabTotal(tabId: number) {
+function toDisplayTableId(id: number, code: string): number {
+  return /^\d+$/.test(code) ? Number(code) : id;
+}
+
+async function resolveTable(inputId: number) {
   const sql = getSql();
   const rows = await sql`
-    SELECT COALESCE(SUM(ol.qty * ol.unit_price), 0)::int AS subtotal
-    FROM order_lines ol
-    JOIN order_rounds r ON r.id = ol.round_id
-    WHERE r.tab_id = ${tabId}
+    SELECT id, code, "areaId"
+    FROM "DiningTable"
+    WHERE active = true AND (code = ${String(inputId)} OR id = ${inputId})
+    ORDER BY CASE WHEN code = ${String(inputId)} THEN 0 ELSE 1 END
+    LIMIT 1
   `;
-  const subtotal = Math.max(0, rows[0]?.subtotal ?? 0);
-  await sql`UPDATE tabs SET subtotal = ${subtotal}, total = ${subtotal} WHERE id = ${tabId}`;
-  return subtotal;
+  return rows[0] ?? null;
+}
+
+async function verifyApproverPin(pin: string): Promise<number | null> {
+  if (!pin) return null;
+  const sql = getSql();
+  const approvers = await sql`
+    SELECT id, "pinHash"
+    FROM "Staff"
+    WHERE active = true AND role IN ('SHIFT_MANAGER', 'OWNER') AND "pinHash" IS NOT NULL
+  `;
+  for (const row of approvers) {
+    if (await bcrypt.compare(pin, String(row.pinHash))) {
+      return Number(row.id);
+    }
+  }
+  return null;
+}
+
+function getVietnamClock() {
+  const now = new Date();
+  const vn = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Ho_Chi_Minh' }));
+  const day = vn.getDay() === 0 ? 7 : vn.getDay();
+  const hh = String(vn.getHours()).padStart(2, '0');
+  const mm = String(vn.getMinutes()).padStart(2, '0');
+  return { day, hhmm: `${hh}:${mm}` };
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {
+  let sql: ReturnType<typeof getSql>;
   try {
-    await ensureSchema();
+    sql = getSql();
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Lỗi kết nối cơ sở dữ liệu.';
-    return sendError(res, 500, 'DB_INIT_ERROR', msg);
+    return sendError(res, 500, 'DB_CONFIG_ERROR', msg);
   }
 
-  const sql = getSql();
   const method = (req.method || 'GET').toUpperCase();
   const path = getRoutePath(req);
   const body = parseRequestBody(req);
 
   try {
-    // 1. Auth: Login
+    // 1. Auth: Login against Prisma "Staff" table (bcrypt passwordHash)
     if (path === '/auth/login' && method === 'POST') {
       const email = String(body.email || '').trim().toLowerCase();
       const password = String(body.password || '');
       const rows = await sql`
-        SELECT id, full_name, email, password, role, active
-        FROM users WHERE LOWER(email) = ${email} LIMIT 1
+        SELECT id, "fullName", email, "passwordHash", role, active
+        FROM "Staff"
+        WHERE LOWER(email) = ${email}
+        LIMIT 1
       `;
-      const user = rows[0];
-      if (!user || user.password !== password) {
+      const staff = rows[0];
+      if (!staff || !(await bcrypt.compare(password, String(staff.passwordHash)))) {
         return sendError(res, 401, 'INVALID_CREDENTIALS', 'Email hoặc mật khẩu không đúng.');
       }
-      if (!user.active) {
+      if (!staff.active) {
         return sendError(res, 403, 'ACCOUNT_LOCKED', 'Tài khoản đã bị khóa.');
       }
       const tokenUser = {
-        id: user.id as number,
-        fullName: user.full_name as string,
-        email: user.email as string,
-        role: user.role as 'COUNTER' | 'SHIFT_MANAGER' | 'OWNER'
+        id: Number(staff.id),
+        fullName: String(staff.fullName),
+        email: String(staff.email),
+        role: staff.role as 'COUNTER' | 'SHIFT_MANAGER' | 'OWNER'
       };
       return res.status(200).json({ token: signToken(tokenUser), user: tokenUser });
     }
 
-    // All remaining routes require authentication
     const authUser = verifyToken(req);
     if (!authUser) {
       return sendError(res, 401, 'UNAUTHORIZED', 'Phiên đăng nhập hết hạn hoặc chưa đăng nhập.');
@@ -92,102 +122,150 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       return res.status(200).json(authUser);
     }
 
-    // 3. Menu
+    // 3. Menu (from MenuItem + MenuGroup + KitchenStation + active HappyHour)
     if (path === '/menu' && method === 'GET') {
+      const { day, hhmm } = getVietnamClock();
       const items = await sql`
-        SELECT id, shortcut, name, category, price, station
-        FROM menu_items WHERE active = true ORDER BY name
+        SELECT mi.id, mi.shortcut, mi.name, mg.name AS category, mi.price, ks.name AS station
+        FROM "MenuItem" mi
+        JOIN "MenuGroup" mg ON mg.id = mi."groupId"
+        JOIN "KitchenStation" ks ON ks.id = mi."stationId"
+        WHERE mi.active = true AND mi.available = true
+        ORDER BY mg."sortOrder", mi."sortOrder", mi.id
       `;
-      return res.status(200).json(items);
+      const happyPrices = await sql`
+        SELECT hhp."menuItemId", hhp.price
+        FROM "HappyHourPrice" hhp
+        JOIN "HappyHour" hh ON hh.id = hhp."happyHourId"
+        WHERE hh.enabled = true
+          AND ${day} = ANY(hh.weekdays)
+          AND hh."startTime" <= ${hhmm}
+          AND hh."endTime" >= ${hhmm}
+      `;
+      const happyMap = new Map(happyPrices.map((p) => [Number(p.menuItemId), Number(p.price)]));
+      return res.status(200).json(items.map((item) => ({
+        id: String(item.id),
+        shortcut: String(item.shortcut),
+        name: String(item.name),
+        category: String(item.category),
+        price: happyMap.get(Number(item.id)) ?? Number(item.price),
+        station: String(item.station)
+      })));
     }
 
     // 4. Areas with tables
     if (path === '/areas' && method === 'GET') {
-      const areas = await sql`SELECT id, name FROM areas ORDER BY sort_order, id`;
-      const tables = await sql`SELECT id, area_id, code FROM dining_tables ORDER BY id`;
-      const result = areas.map((area) => ({
-        id: area.id,
-        name: area.name,
+      const areas = await sql`SELECT id, name FROM "Area" WHERE active = true ORDER BY "sortOrder", id`;
+      const tables = await sql`SELECT id, "areaId", code FROM "DiningTable" WHERE active = true ORDER BY "sortOrder", id`;
+      return res.status(200).json(areas.map((area) => ({
+        id: Number(area.id),
+        name: String(area.name),
         tables: tables
-          .filter((t) => t.area_id === area.id)
-          .map((t) => ({ id: t.id, code: t.code }))
-      }));
-      return res.status(200).json(result);
+          .filter((t) => Number(t.areaId) === Number(area.id))
+          .map((t) => ({ id: toDisplayTableId(Number(t.id), String(t.code)), code: String(t.code) }))
+      })));
     }
 
     // 5. Tabs summary
     if (path === '/tabs/summary' && method === 'GET') {
-      const tables = await sql`SELECT id, area_id, code FROM dining_tables ORDER BY id`;
+      const tables = await sql`
+        SELECT id, "areaId", code
+        FROM "DiningTable"
+        WHERE active = true
+        ORDER BY "sortOrder", id
+      `;
       const openTabs = await sql`
-        SELECT id, table_id, bill_no, status, guest_count, provisional_count, opened_at, total
-        FROM tabs WHERE closed_at IS NULL
+        SELECT id, "tableId", "billNo", "guestCount", "openedAt", "billDiscount"
+        FROM "Tab"
+        WHERE status = 'OPEN' AND "closedAt" IS NULL
       `;
       const openRounds = await sql`
-        SELECT r.id, r.tab_id, r.staff_name, r.sent_at
-        FROM order_rounds r
-        JOIN tabs t ON t.id = r.tab_id
-        WHERE t.closed_at IS NULL
-        ORDER BY r.sent_at ASC, r.id ASC
+        SELECT r.id, r."tabId", r."createdAt", s."fullName" AS "staffName"
+        FROM "OrderRound" r
+        JOIN "Tab" t ON t.id = r."tabId"
+        JOIN "Staff" s ON s.id = r."createdById"
+        WHERE t.status = 'OPEN' AND t."closedAt" IS NULL
+        ORDER BY r."createdAt" ASC, r.id ASC
       `;
       const openLines = await sql`
-        SELECT ol.id, ol.round_id, ol.name, ol.qty, ol.unit_price, ol.category, ol.station, ol.line_type, ol.reason, ol.note
-        FROM order_lines ol
-        JOIN order_rounds r ON r.id = ol.round_id
-        JOIN tabs t ON t.id = r.tab_id
-        WHERE t.closed_at IS NULL
+        SELECT ol.id, ol."roundId", mi.name, ol.qty, ol."unitPrice",
+               mg.name AS category, ks.name AS station,
+               ol."lineType", ol.reason, ol.note
+        FROM "OrderLine" ol
+        JOIN "OrderRound" r ON r.id = ol."roundId"
+        JOIN "Tab" t ON t.id = r."tabId"
+        JOIN "MenuItem" mi ON mi.id = ol."menuItemId"
+        JOIN "MenuGroup" mg ON mg.id = mi."groupId"
+        JOIN "KitchenStation" ks ON ks.id = mi."stationId"
+        WHERE t.status = 'OPEN' AND t."closedAt" IS NULL
         ORDER BY ol.id ASC
       `;
+      const provPrints = await sql`
+        SELECT bp."tabId", COUNT(*)::int AS cnt
+        FROM "BillPrint" bp
+        JOIN "Tab" t ON t.id = bp."tabId"
+        WHERE t.status = 'OPEN' AND t."closedAt" IS NULL AND bp.kind = 'PROVISIONAL'
+        GROUP BY bp."tabId"
+      `;
 
-      const tabByTable = new Map(openTabs.map((t) => [t.table_id as number, t]));
+      const tabByTableId = new Map(openTabs.map((t) => [Number(t.tableId), t]));
+      const provMap = new Map(provPrints.map((p) => [Number(p.tabId), Number(p.cnt)]));
       let occupied = 0;
       let openAmount = 0;
 
       const summaryTables = tables.map((table) => {
-        const tab = tabByTable.get(table.id as number);
+        const displayId = toDisplayTableId(Number(table.id), String(table.code));
+        const tab = tabByTableId.get(Number(table.id));
         if (!tab) {
           return {
-            tableId: table.id,
-            areaId: table.area_id,
-            code: table.code,
+            tableId: displayId,
+            areaId: Number(table.areaId),
+            code: String(table.code),
             status: 'EMPTY'
           };
         }
-        occupied += 1;
-        const tabTotal = Number(tab.total || 0);
-        openAmount += tabTotal;
 
-        const rounds = openRounds
-          .filter((r) => r.tab_id === tab.id)
-          .map((r) => ({
-            id: String(r.id),
-            sentAt: new Date(r.sent_at as string).toISOString(),
-            staffName: r.staff_name,
-            lines: openLines
-              .filter((l) => l.round_id === r.id)
-              .map((l) => ({
-                id: String(l.id),
-                name: l.name,
-                quantity: l.qty,
-                price: l.unit_price,
-                category: l.category ?? undefined,
-                station: l.station ?? undefined,
-                adjustment: l.line_type !== 'ITEM',
-                reason: l.reason ?? undefined,
-                note: l.note ?? undefined
-              }))
-          }));
+        occupied += 1;
+        const tabRounds = openRounds.filter((r) => Number(r.tabId) === Number(tab.id));
+        const roundIds = new Set(tabRounds.map((r) => Number(r.id)));
+        const tabLines = openLines.filter((l) => roundIds.has(Number(l.roundId)));
+        const subtotal = Math.max(
+          0,
+          tabLines.reduce((sum, l) => sum + Number(l.qty) * Number(l.unitPrice), 0) - Number(tab.billDiscount || 0)
+        );
+        openAmount += subtotal;
+        const provisionalCount = provMap.get(Number(tab.id)) ?? 0;
+
+        const rounds = tabRounds.map((r) => ({
+          id: String(r.id),
+          sentAt: new Date(r.createdAt as string).toISOString(),
+          staffName: String(r.staffName),
+          lines: tabLines
+            .filter((l) => Number(l.roundId) === Number(r.id))
+            .map((l) => ({
+              id: String(l.id),
+              name: String(l.name),
+              quantity: Number(l.qty),
+              price: Number(l.unitPrice),
+              category: String(l.category),
+              station: String(l.station),
+              adjustment: l.lineType !== 'NORMAL',
+              reason: l.reason ?? undefined,
+              note: l.note ?? undefined
+            }))
+        }));
 
         return {
-          tableId: table.id,
-          areaId: table.area_id,
-          code: table.code,
-          status: tab.status === 'PROVISIONAL_PRINTED' ? 'PROVISIONAL_PRINTED' : 'OCCUPIED',
-          tabId: tab.id,
-          billNo: tab.bill_no,
-          total: tabTotal,
-          openedAt: new Date(tab.opened_at as string).toISOString(),
-          guestCount: tab.guest_count,
-          provisionalCount: tab.provisional_count,
+          tableId: displayId,
+          areaId: Number(table.areaId),
+          code: String(table.code),
+          status: provisionalCount > 0 ? 'PROVISIONAL_PRINTED' : 'OCCUPIED',
+          tabId: Number(tab.id),
+          billNo: tab.billNo ? String(tab.billNo) : `HD-${tab.id}`,
+          total: subtotal,
+          openedAt: new Date(tab.openedAt as string).toISOString(),
+          guestCount: tab.guestCount !== null ? Number(tab.guestCount) : null,
+          provisionalCount,
           rounds
         };
       });
@@ -202,70 +280,118 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // 6. Open tab
     if (path === '/tabs' && method === 'POST') {
-      const tableId = Number(body.tableId);
-      const guestCount = body.guestCount != null ? Number(body.guestCount) : null;
-      const existing = await sql`SELECT id FROM tabs WHERE table_id = ${tableId} AND closed_at IS NULL LIMIT 1`;
-      if (existing.length > 0) {
-        return res.status(200).json({ tabId: existing[0].id });
-      }
-      const billNo = `HD-${Date.now().toString().slice(-6)}-${tableId}`;
-      const inserted = await sql`
-        INSERT INTO tabs (table_id, bill_no, status, guest_count)
-        VALUES (${tableId}, ${billNo}, 'OCCUPIED', ${guestCount})
-        RETURNING id, bill_no
+      const table = await resolveTable(Number(body.tableId));
+      if (!table) return sendError(res, 404, 'TABLE_NOT_FOUND', 'Không tìm thấy bàn.');
+
+      const existing = await sql`
+        SELECT id, "tableId", "guestCount", status, "openedAt"
+        FROM "Tab"
+        WHERE "tableId" = ${table.id} AND status = 'OPEN' AND "closedAt" IS NULL
+        LIMIT 1
       `;
-      return res.status(201).json(inserted[0]);
+      if (existing.length > 0) {
+        return sendError(res, 409, 'TABLE_ALREADY_OPEN', 'Bàn đã được mở.', { tabId: existing[0].id });
+      }
+
+      const guestCount = body.guestCount != null ? Number(body.guestCount) : null;
+      const inserted = await sql`
+        INSERT INTO "Tab" ("tableId", "guestCount", status, "openedById")
+        VALUES (${table.id}, ${guestCount}, 'OPEN', ${authUser.id})
+        RETURNING id, "tableId", "guestCount", status, "openedAt"
+      `;
+      const created = inserted[0];
+      await sql`
+        INSERT INTO "AuditLog" ("actorId", action, entity, "entityId", payload)
+        VALUES (${authUser.id}, 'TAB_OPENED', 'Tab', ${created.id}, ${JSON.stringify({ tableId: table.id, guestCount })}::jsonb)
+      `;
+      return res.status(201).json(created);
     }
 
     // 7. Add round to table
     const roundMatch = path.match(/^\/tabs\/(\d+)\/rounds$/);
     if (roundMatch && method === 'POST') {
-      const tableId = Number(roundMatch[1]);
-      let tabs = await sql`SELECT id FROM tabs WHERE table_id = ${tableId} AND closed_at IS NULL LIMIT 1`;
+      const table = await resolveTable(Number(roundMatch[1]));
+      if (!table) return sendError(res, 404, 'TABLE_NOT_FOUND', 'Không tìm thấy bàn.');
+
+      let tabs = await sql`
+        SELECT id FROM "Tab" WHERE "tableId" = ${table.id} AND status = 'OPEN' AND "closedAt" IS NULL LIMIT 1
+      `;
       if (tabs.length === 0) {
-        const billNo = `HD-${Date.now().toString().slice(-6)}-${tableId}`;
         tabs = await sql`
-          INSERT INTO tabs (table_id, bill_no, status) VALUES (${tableId}, ${billNo}, 'OCCUPIED') RETURNING id
+          INSERT INTO "Tab" ("tableId", status, "openedById")
+          VALUES (${table.id}, 'OPEN', ${authUser.id})
+          RETURNING id
         `;
       }
-      const tabId = tabs[0].id as number;
+      const tabId = Number(tabs[0].id);
       const items = Array.isArray(body.items) ? body.items : [];
       if (items.length === 0) {
         return sendError(res, 400, 'EMPTY_ROUND', 'Lượt gọi món không được để trống.');
       }
 
       const roundRows = await sql`
-        INSERT INTO order_rounds (tab_id, staff_name)
-        VALUES (${tabId}, ${authUser.fullName})
+        INSERT INTO "OrderRound" ("tabId", "createdById")
+        VALUES (${tabId}, ${authUser.id})
         RETURNING id
       `;
-      const roundId = roundRows[0].id as number;
+      const roundId = Number(roundRows[0].id);
+
+      const { day, hhmm } = getVietnamClock();
+      const happyPrices = await sql`
+        SELECT hhp."menuItemId", hhp.price
+        FROM "HappyHourPrice" hhp
+        JOIN "HappyHour" hh ON hh.id = hhp."happyHourId"
+        WHERE hh.enabled = true
+          AND ${day} = ANY(hh.weekdays)
+          AND hh."startTime" <= ${hhmm}
+          AND hh."endTime" >= ${hhmm}
+      `;
+      const happyMap = new Map(happyPrices.map((p) => [Number(p.menuItemId), Number(p.price)]));
 
       for (const item of items) {
-        const menuId = String(item.menuItemId || '');
+        const menuItemId = Number(item.menuItemId);
         const qty = Number(item.qty || 1);
         const note = item.note ? String(item.note) : null;
-        const menuRows = await sql`SELECT id, name, category, price, station FROM menu_items WHERE id = ${menuId} LIMIT 1`;
+        const menuRows = await sql`
+          SELECT mi.id, mi.price, mi."defaultTapId", t."currentKegId"
+          FROM "MenuItem" mi
+          LEFT JOIN "Tap" t ON t.id = mi."defaultTapId"
+          WHERE mi.id = ${menuItemId}
+          LIMIT 1
+        `;
         const menu = menuRows[0];
         if (!menu) continue;
+        const unitPrice = happyMap.get(Number(menu.id)) ?? Number(menu.price);
         await sql`
-          INSERT INTO order_lines (round_id, menu_item_id, name, qty, unit_price, category, station, line_type, note)
-          VALUES (${roundId}, ${menu.id}, ${menu.name}, ${qty}, ${menu.price}, ${menu.category}, ${menu.station}, 'ITEM', ${note})
+          INSERT INTO "OrderLine" ("roundId", "menuItemId", qty, "unitPrice", note, "lineType", "tapId", "kegId")
+          VALUES (${roundId}, ${menu.id}, ${qty}, ${unitPrice}, ${note}, 'NORMAL', ${menu.defaultTapId ?? null}, ${menu.currentKegId ?? null})
         `;
       }
 
-      await recalcTabTotal(tabId);
       return res.status(201).json({ roundId });
     }
 
-    // 8. Mark provisional
+    // 8. Mark provisional (insert into BillPrint)
     const provMatch = path.match(/^\/tabs\/(\d+)\/provisional$/);
     if (provMatch && method === 'POST') {
-      const tableId = Number(provMatch[1]);
+      const table = await resolveTable(Number(provMatch[1]));
+      if (!table) return sendError(res, 404, 'TABLE_NOT_FOUND', 'Không tìm thấy bàn.');
+
+      const tabs = await sql`
+        SELECT id FROM "Tab" WHERE "tableId" = ${table.id} AND status = 'OPEN' AND "closedAt" IS NULL LIMIT 1
+      `;
+      if (tabs.length === 0) return sendError(res, 404, 'TAB_NOT_FOUND', 'Bàn chưa mở.');
+      const tabId = Number(tabs[0].id);
+
+      const countRows = await sql`
+        SELECT COALESCE(MAX("printNo"), 0)::int AS max_no
+        FROM "BillPrint"
+        WHERE "tabId" = ${tabId} AND kind = 'PROVISIONAL'
+      `;
+      const nextNo = Number(countRows[0]?.max_no ?? 0) + 1;
       await sql`
-        UPDATE tabs
-        SET status = 'PROVISIONAL_PRINTED', provisional_count = provisional_count + 1
-        WHERE table_id = ${tableId} AND closed_at IS NULL
+        INSERT INTO "BillPrint" ("tabId", kind, "printNo")
+        VALUES (${tabId}, 'PROVISIONAL', ${nextNo})
       `;
       return res.status(204).end();
     }
@@ -273,27 +399,39 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     // 9. Move or Merge table
     const moveMergeMatch = path.match(/^\/tabs\/(\d+)\/(move|merge)$/);
     if (moveMergeMatch && method === 'POST') {
-      const sourceId = Number(moveMergeMatch[1]);
+      const sourceTable = await resolveTable(Number(moveMergeMatch[1]));
+      const targetTable = await resolveTable(Number(body.targetTableId));
+      if (!sourceTable || !targetTable) return sendError(res, 404, 'TABLE_NOT_FOUND', 'Không tìm thấy bàn.');
       const action = moveMergeMatch[2];
-      const targetId = Number(body.targetTableId);
 
-      const srcTabs = await sql`SELECT id FROM tabs WHERE table_id = ${sourceId} AND closed_at IS NULL LIMIT 1`;
+      const srcTabs = await sql`
+        SELECT id FROM "Tab" WHERE "tableId" = ${sourceTable.id} AND status = 'OPEN' AND "closedAt" IS NULL LIMIT 1
+      `;
       if (srcTabs.length === 0) return sendError(res, 404, 'TAB_NOT_FOUND', 'Bàn nguồn chưa mở.');
-      const srcTabId = srcTabs[0].id as number;
+      const srcTabId = Number(srcTabs[0].id);
 
-      const tgtTabs = await sql`SELECT id FROM tabs WHERE table_id = ${targetId} AND closed_at IS NULL LIMIT 1`;
+      const tgtTabs = await sql`
+        SELECT id FROM "Tab" WHERE "tableId" = ${targetTable.id} AND status = 'OPEN' AND "closedAt" IS NULL LIMIT 1
+      `;
 
       if (action === 'move') {
         if (tgtTabs.length > 0) return sendError(res, 409, 'TARGET_OCCUPIED', 'Bàn đích đang có khách.');
-        await sql`UPDATE tabs SET table_id = ${targetId} WHERE id = ${srcTabId}`;
+        await sql`UPDATE "Tab" SET "tableId" = ${targetTable.id} WHERE id = ${srcTabId}`;
+        await sql`
+          INSERT INTO "AuditLog" ("actorId", action, entity, "entityId", payload)
+          VALUES (${authUser.id}, 'TAB_MOVED', 'Tab', ${srcTabId}, ${JSON.stringify({ fromTableId: sourceTable.id, toTableId: targetTable.id })}::jsonb)
+        `;
       } else {
         if (tgtTabs.length === 0) {
-          await sql`UPDATE tabs SET table_id = ${targetId} WHERE id = ${srcTabId}`;
+          await sql`UPDATE "Tab" SET "tableId" = ${targetTable.id} WHERE id = ${srcTabId}`;
         } else {
-          const tgtTabId = tgtTabs[0].id as number;
-          await sql`UPDATE order_rounds SET tab_id = ${tgtTabId} WHERE tab_id = ${srcTabId}`;
-          await sql`UPDATE tabs SET status = 'MERGED', closed_at = NOW(), total = 0 WHERE id = ${srcTabId}`;
-          await recalcTabTotal(tgtTabId);
+          const tgtTabId = Number(tgtTabs[0].id);
+          await sql`UPDATE "OrderRound" SET "tabId" = ${tgtTabId} WHERE "tabId" = ${srcTabId}`;
+          await sql`UPDATE "Tab" SET status = 'MERGED', "closedAt" = NOW(), "mergedIntoId" = ${tgtTabId} WHERE id = ${srcTabId}`;
+          await sql`
+            INSERT INTO "AuditLog" ("actorId", action, entity, "entityId", payload)
+            VALUES (${authUser.id}, 'TAB_MERGED', 'Tab', ${tgtTabId}, ${JSON.stringify({ sourceTabId: srcTabId })}::jsonb)
+          `;
         }
       }
       return res.status(204).end();
@@ -305,20 +443,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const lineId = Number(adjustMatch[1]);
       const action = adjustMatch[2];
       const lineRows = await sql`
-        SELECT ol.id, ol.round_id, ol.name, ol.unit_price, ol.category, ol.station, r.tab_id
-        FROM order_lines ol
-        JOIN order_rounds r ON r.id = ol.round_id
-        WHERE ol.id = ${lineId} LIMIT 1
+        SELECT id, "roundId", "menuItemId", "unitPrice", "tapId", "kegId"
+        FROM "OrderLine"
+        WHERE id = ${lineId}
+        LIMIT 1
       `;
       const orig = lineRows[0];
       if (!orig) return sendError(res, 404, 'LINE_NOT_FOUND', 'Không tìm thấy dòng món.');
 
+      let approvedById: number | null = authUser.role === 'COUNTER' ? null : authUser.id;
       if (authUser.role === 'COUNTER') {
-        const pin = String(body.approverPin || '');
-        const approvers = await sql`
-          SELECT id FROM users WHERE pin = ${pin} AND active = true AND role IN ('SHIFT_MANAGER', 'OWNER') LIMIT 1
-        `;
-        if (approvers.length === 0) {
+        approvedById = await verifyApproverPin(String(body.approverPin || ''));
+        if (!approvedById) {
           return sendError(res, 403, 'INVALID_PIN', 'Mã PIN quản lý không hợp lệ.');
         }
       }
@@ -328,60 +464,119 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       if (action === 'void') {
         const qty = Math.abs(Number(body.qty || 1));
+        const inserted = await sql`
+          INSERT INTO "OrderLine" ("roundId", "menuItemId", qty, "unitPrice", note, "lineType", "refLineId", reason, "requestedById", "approvedById", "tapId", "kegId")
+          VALUES (${orig.roundId}, ${orig.menuItemId}, ${-qty}, ${orig.unitPrice}, ${note}, 'VOID', ${orig.id}, ${reason}, ${authUser.id}, ${approvedById}, ${orig.tapId ?? null}, ${orig.kegId ?? null})
+          RETURNING id
+        `;
         await sql`
-          INSERT INTO order_lines (round_id, name, qty, unit_price, category, station, line_type, reason, note)
-          VALUES (${orig.round_id}, ${`${orig.name} (Hủy)`}, ${-qty}, ${orig.unit_price}, ${orig.category}, ${orig.station}, 'VOID', ${reason}, ${note})
+          INSERT INTO "AuditLog" ("actorId", action, entity, "entityId", payload)
+          VALUES (${authUser.id}, 'LINE_VOIDED', 'OrderLine', ${inserted[0].id}, ${JSON.stringify({ refLineId: orig.id, qty, reason })}::jsonb)
         `;
       } else {
         const discountAmount = Math.abs(Number(body.discountAmount || 0));
+        const inserted = await sql`
+          INSERT INTO "OrderLine" ("roundId", "menuItemId", qty, "unitPrice", note, "lineType", "refLineId", reason, "requestedById", "approvedById")
+          VALUES (${orig.roundId}, ${orig.menuItemId}, 1, ${-discountAmount}, ${note}, 'DISCOUNT', ${orig.id}, ${reason}, ${authUser.id}, ${approvedById})
+          RETURNING id
+        `;
         await sql`
-          INSERT INTO order_lines (round_id, name, qty, unit_price, category, station, line_type, reason, note)
-          VALUES (${orig.round_id}, ${`${orig.name} (Giảm giá)`}, 1, ${-discountAmount}, ${orig.category}, ${orig.station}, 'DISCOUNT', ${reason}, ${note})
+          INSERT INTO "AuditLog" ("actorId", action, entity, "entityId", payload)
+          VALUES (${authUser.id}, 'LINE_DISCOUNTED', 'OrderLine', ${inserted[0].id}, ${JSON.stringify({ refLineId: orig.id, discountAmount, reason })}::jsonb)
         `;
       }
 
-      await recalcTabTotal(orig.tab_id as number);
       return res.status(204).end();
     }
 
     // 11. Pay table
     const payMatch = path.match(/^\/tabs\/(\d+)\/pay$/);
     if (payMatch && method === 'POST') {
-      const tableId = Number(payMatch[1]);
+      const table = await resolveTable(Number(payMatch[1]));
+      if (!table) return sendError(res, 404, 'TABLE_NOT_FOUND', 'Không tìm thấy bàn.');
+
       const tabs = await sql`
-        SELECT id, bill_no FROM tabs WHERE table_id = ${tableId} AND closed_at IS NULL LIMIT 1
+        SELECT id, "billNo"
+        FROM "Tab"
+        WHERE "tableId" = ${table.id} AND status = 'OPEN' AND "closedAt" IS NULL
+        LIMIT 1
       `;
       if (tabs.length === 0) return sendError(res, 404, 'TAB_NOT_FOUND', 'Bàn chưa có hóa đơn mở.');
       const tab = tabs[0];
+      const tabId = Number(tab.id);
 
       const lines = await sql`
-        SELECT ol.id, ol.name, ol.qty, ol.unit_price, ol.line_type, ol.reason, ol.note
-        FROM order_lines ol
-        JOIN order_rounds r ON r.id = ol.round_id
-        WHERE r.tab_id = ${tab.id}
+        SELECT ol.id, mi.name, ol.qty, ol."unitPrice", ol."lineType", ol.reason, ol.note
+        FROM "OrderLine" ol
+        JOIN "OrderRound" r ON r.id = ol."roundId"
+        JOIN "MenuItem" mi ON mi.id = ol."menuItemId"
+        WHERE r."tabId" = ${tabId}
         ORDER BY ol.id ASC
       `;
-      const subtotal = Math.max(0, lines.reduce((sum, l) => sum + Number(l.qty) * Number(l.unit_price), 0));
+
+      const subtotal = Math.max(0, lines.reduce((sum, l) => sum + Number(l.qty) * Number(l.unitPrice), 0));
       const billDiscount = body.billDiscount || {};
       const discountVal = Number(billDiscount.value || 0);
       const discount = billDiscount.type === 'PERCENT'
         ? Math.round((subtotal * discountVal) / 100)
         : Math.min(subtotal, Math.max(0, discountVal));
+
+      let discountApprovedById: number | null = null;
+      if (discount > 0) {
+        if (authUser.role === 'COUNTER') {
+          discountApprovedById = await verifyApproverPin(String(body.approverPin || ''));
+          if (!discountApprovedById) {
+            return sendError(res, 403, 'INVALID_PIN', 'Mã PIN quản lý không hợp lệ.');
+          }
+        } else {
+          discountApprovedById = authUser.id;
+        }
+      }
+
       const total = Math.max(0, subtotal - discount);
       const payments = Array.isArray(body.payments) ? body.payments : [];
       const paid = payments.reduce((sum: number, p: any) => sum + Number(p.amount || 0), 0);
+      if (paid < total) {
+        return sendError(res, 400, 'INSUFFICIENT_PAYMENT', 'Số tiền nhận chưa đủ.');
+      }
       const change = Math.max(0, paid - total);
+
+      const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const billNo = tab.billNo ? String(tab.billNo) : `HD-${todayStr}-${String(tabId).padStart(4, '0')}`;
       const paidAt = new Date().toISOString();
 
       await sql`
-        UPDATE tabs
-        SET status = 'PAID', closed_at = NOW(), subtotal = ${subtotal}, discount = ${discount},
-            total = ${total}, paid = ${paid}, change_amount = ${change}, payments_json = ${JSON.stringify(payments)}::jsonb
-        WHERE id = ${tab.id}
+        UPDATE "Tab"
+        SET status = 'PAID',
+            "closedAt" = NOW(),
+            "billNo" = ${billNo},
+            "billDiscount" = ${discount},
+            "billDiscountById" = ${discount > 0 ? authUser.id : null},
+            "billDiscountApprovedById" = ${discountApprovedById}
+        WHERE id = ${tabId}
+      `;
+
+      for (const p of payments) {
+        const amount = Number(p.amount || 0);
+        if (amount <= 0) continue;
+        const methodVal = p.method === 'TRANSFER' ? 'TRANSFER' : 'CASH';
+        await sql`
+          INSERT INTO "Payment" ("tabId", method, amount, "receivedById")
+          VALUES (${tabId}, ${methodVal}, ${amount}, ${authUser.id})
+        `;
+      }
+
+      await sql`
+        INSERT INTO "BillPrint" ("tabId", kind, "printNo")
+        VALUES (${tabId}, 'FINAL', 1)
+      `;
+      await sql`
+        INSERT INTO "AuditLog" ("actorId", action, entity, "entityId", payload)
+        VALUES (${authUser.id}, 'TAB_PAID', 'Tab', ${tabId}, ${JSON.stringify({ billNo, total, discount })}::jsonb)
       `;
 
       return res.status(200).json({
-        billNo: tab.bill_no,
+        billNo,
         subtotal,
         discount,
         total,
@@ -391,26 +586,45 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         lines: lines.map((l) => ({
           id: l.id,
           name: l.name,
-          qty: l.qty,
-          unitPrice: l.unit_price,
-          lineType: l.line_type,
+          qty: Number(l.qty),
+          unitPrice: Number(l.unitPrice),
+          lineType: l.lineType === 'NORMAL' ? 'ITEM' : l.lineType,
           reason: l.reason ?? undefined,
           note: l.note ?? null
         }))
       });
     }
 
-    // 12. Reports
+    // 12. Reports (from real Prisma tables)
     if (path === '/reports/today' && method === 'GET') {
       const paidRows = await sql`
-        SELECT COALESCE(SUM(total), 0)::int AS revenue, COUNT(*)::int AS bills
-        FROM tabs WHERE status = 'PAID' AND closed_at::date = CURRENT_DATE
+        SELECT
+          COALESCE(SUM(line_sum - t."billDiscount"), 0)::int AS revenue,
+          COUNT(*)::int AS bills
+        FROM "Tab" t
+        LEFT JOIN (
+          SELECT r."tabId", COALESCE(SUM(ol.qty * ol."unitPrice"), 0)::int AS line_sum
+          FROM "OrderRound" r
+          JOIN "OrderLine" ol ON ol."roundId" = r.id
+          GROUP BY r."tabId"
+        ) s ON s."tabId" = t.id
+        WHERE t.status = 'PAID'
+          AND (t."closedAt" AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
       `;
       const openRows = await sql`
-        SELECT COALESCE(SUM(total), 0)::int AS open_amount, COUNT(*)::int AS occupied
-        FROM tabs WHERE closed_at IS NULL
+        SELECT
+          COALESCE(SUM(COALESCE(s.line_sum, 0) - t."billDiscount"), 0)::int AS open_amount,
+          COUNT(*)::int AS occupied
+        FROM "Tab" t
+        LEFT JOIN (
+          SELECT r."tabId", COALESCE(SUM(ol.qty * ol."unitPrice"), 0)::int AS line_sum
+          FROM "OrderRound" r
+          JOIN "OrderLine" ol ON ol."roundId" = r.id
+          GROUP BY r."tabId"
+        ) s ON s."tabId" = t.id
+        WHERE t.status = 'OPEN' AND t."closedAt" IS NULL
       `;
-      const tableCountRows = await sql`SELECT COUNT(*)::int AS total FROM dining_tables`;
+      const tableCountRows = await sql`SELECT COUNT(*)::int AS total FROM "DiningTable" WHERE active = true`;
       return res.status(200).json({
         revenue: paidRows[0]?.revenue ?? 0,
         bills: paidRows[0]?.bills ?? 0,
@@ -421,17 +635,55 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     if (path === '/reports/keg-loss' && method === 'GET') {
-      return res.status(200).json({ threshold: 5, totalLossLiters: 0, totalLossAmount: 0, kegs: [] });
+      const threshold = Number(req.query.threshold || 5);
+      const kegs = await sql`
+        SELECT k.id AS "kegId", k.code, k."beerName", COALESCE(t.name, '—') AS "tapName",
+               k."capacityMl", COALESCE(k."soldMl", 0) AS "soldMl",
+               k."tappedAt", k."emptiedAt"
+        FROM "Keg" k
+        LEFT JOIN "Tap" t ON t.id = k."tapId"
+        WHERE k.status = 'EMPTY'
+        ORDER BY k."emptiedAt" DESC
+      `;
+      let totalLossMl = 0;
+      const mapped = kegs.map((k) => {
+        const cap = Number(k.capacityMl);
+        const sold = Number(k.soldMl);
+        const lossMl = Math.max(0, cap - sold);
+        totalLossMl += lossMl;
+        const lossPercent = cap > 0 ? Number(((lossMl / cap) * 100).toFixed(1)) : 0;
+        return {
+          kegId: Number(k.kegId),
+          code: String(k.code),
+          beerName: String(k.beerName),
+          tapName: String(k.tapName),
+          capacityMl: cap,
+          soldMl: sold,
+          lossMl,
+          lossPercent,
+          tappedAt: k.tappedAt ? new Date(k.tappedAt as string).toISOString() : '',
+          emptiedAt: k.emptiedAt ? new Date(k.emptiedAt as string).toISOString() : '',
+          overThreshold: lossPercent > threshold
+        };
+      });
+      return res.status(200).json({
+        threshold,
+        totalLossLiters: Number((totalLossMl / 1000).toFixed(2)),
+        totalLossAmount: Math.round((totalLossMl / 500) * 15000),
+        kegs: mapped
+      });
     }
 
     if (path === '/reports/voids' && method === 'GET') {
       const rows = await sql`
-        SELECT ol.id, CONCAT('Bàn ', t.table_id) AS "table", ol.name AS item, ol.qty AS quantity,
-               ABS(ol.qty * ol.unit_price)::int AS amount, COALESCE(ol.reason, 'Khác') AS reason
-        FROM order_lines ol
-        JOIN order_rounds r ON r.id = ol.round_id
-        JOIN tabs t ON t.id = r.tab_id
-        WHERE ol.line_type IN ('VOID', 'DISCOUNT')
+        SELECT ol.id, CONCAT('Bàn ', dt.code) AS "table", mi.name AS item, ol.qty AS quantity,
+               ABS(ol.qty * ol."unitPrice")::int AS amount, COALESCE(ol.reason, 'OTHER') AS reason
+        FROM "OrderLine" ol
+        JOIN "OrderRound" r ON r.id = ol."roundId"
+        JOIN "Tab" t ON t.id = r."tabId"
+        JOIN "DiningTable" dt ON dt.id = t."tableId"
+        JOIN "MenuItem" mi ON mi.id = ol."menuItemId"
+        WHERE ol."lineType" IN ('VOID', 'DISCOUNT')
         ORDER BY ol.id DESC LIMIT 50
       `;
       return res.status(200).json(rows);
@@ -439,11 +691,12 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     if (path === '/reports/top-items' && method === 'GET') {
       const rows = await sql`
-        SELECT ROW_NUMBER() OVER (ORDER BY SUM(ol.qty * ol.unit_price) DESC)::int AS id,
-               ol.name, SUM(ol.qty)::int AS quantity, SUM(ol.qty * ol.unit_price)::int AS revenue
-        FROM order_lines ol
-        WHERE ol.line_type = 'ITEM'
-        GROUP BY ol.name
+        SELECT ROW_NUMBER() OVER (ORDER BY SUM(ol.qty * ol."unitPrice") DESC)::int AS id,
+               mi.name, SUM(ol.qty)::int AS quantity, SUM(ol.qty * ol."unitPrice")::int AS revenue
+        FROM "OrderLine" ol
+        JOIN "MenuItem" mi ON mi.id = ol."menuItemId"
+        WHERE ol."lineType" = 'NORMAL'
+        GROUP BY mi.name
         ORDER BY revenue DESC LIMIT 10
       `;
       return res.status(200).json(rows);
@@ -451,10 +704,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     if (path === '/reports/hourly' && method === 'GET') {
       const rows = await sql`
-        SELECT EXTRACT(HOUR FROM closed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::int AS hour,
-               SUM(total)::int AS revenue
-        FROM tabs
-        WHERE status = 'PAID' AND closed_at::date = CURRENT_DATE
+        SELECT EXTRACT(HOUR FROM t."closedAt" AT TIME ZONE 'Asia/Ho_Chi_Minh')::int AS hour,
+               COALESCE(SUM(s.line_sum - t."billDiscount"), 0)::int AS revenue
+        FROM "Tab" t
+        LEFT JOIN (
+          SELECT r."tabId", COALESCE(SUM(ol.qty * ol."unitPrice"), 0)::int AS line_sum
+          FROM "OrderRound" r
+          JOIN "OrderLine" ol ON ol."roundId" = r.id
+          GROUP BY r."tabId"
+        ) s ON s."tabId" = t.id
+        WHERE t.status = 'PAID'
+          AND (t."closedAt" AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
         GROUP BY 1 ORDER BY 1
       `;
       return res.status(200).json(rows);
