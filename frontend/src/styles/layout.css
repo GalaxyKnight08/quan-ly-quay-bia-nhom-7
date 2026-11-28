@@ -39,6 +39,7 @@
 .page-heading h1 { margin: 0; font: 700 25px/1.25 'Manrope', sans-serif; letter-spacing: 0; }
 .page-heading p { margin: 7px 0 0; color: var(--muted); font-size: 13px; }
 .button-primary, .button-secondary { display: inline-flex; min-height: 39px; align-items: center; justify-content: center; gap: 8px; padding: 0 13px; border: 1px solid transparent; border-radius: 5px; font-size: 12px; font-weight: 700; transition: background .15s, border-color .15s; }
+.button-primary:disabled, .button-secondary:disabled { cursor: not-allowed; opacity: .48; }
 .button-primary { background: var(--green); color: white; }
 .button-primary:hover { background: var(--green-dark); }
 .button-secondary { border-color: var(--line); background: white; color: #536057; }

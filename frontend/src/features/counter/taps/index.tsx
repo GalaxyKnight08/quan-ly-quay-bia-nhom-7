@@ -25,7 +25,14 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
 
   useEffect(() => { void loadTaps(); }, [loadTaps]);
 
+  const canReplaceTap = (tap: TapInfo) => !tap.kegCode || tap.soldMl / (tap.capacityMl || 1) > 0.9;
+
   const openReplaceDialog = (tap: TapInfo) => {
+    if (!canReplaceTap(tap)) {
+      const pct = Math.round((tap.soldMl / (tap.capacityMl || 1)) * 100);
+      onToast(`${tap.name} mới dùng ${pct}%, chỉ được thay keg khi đã dùng trên 90%.`);
+      return;
+    }
     const matching = availableKegs.filter((keg) => !tap.beerName || keg.beerName === tap.beerName);
     setSelectedKegId(matching[0] ? String(matching[0].id) : '');
     setConfirmTap(tap);
@@ -69,8 +76,16 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
             <div className="tap-progress-label"><span>Đã bán</span><strong>{soldLiters} / {capLiters} L</strong></div>
             <div className="tap-progress"><span style={{ width: `${pct}%` }} /></div>
             <div className="tap-card-footer">
-              <span>Còn khoảng {Math.max(0, Number((capLiters - soldLiters).toFixed(1)))} L</span>
-              <button className="button-secondary" type="button" onClick={() => openReplaceDialog(tap)}>Thay keg</button>
+              <span>Còn khoảng {Math.max(0, Number((capLiters - soldLiters).toFixed(1)))} L ({Math.round(pct)}%)</span>
+              <button
+                className="button-secondary"
+                type="button"
+                disabled={!canReplaceTap(tap)}
+                title={canReplaceTap(tap) ? 'Thay keg mới' : 'Chỉ thay keg khi đã dùng trên 90%'}
+                onClick={() => openReplaceDialog(tap)}
+              >
+                Thay keg
+              </button>
             </div>
           </article>;
         })}
@@ -79,6 +94,9 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
     {confirmTap && <Modal title="Chọn keg thay mới" onClose={() => setConfirmTap(null)}>
       <div className="modal-body">
         <p><strong>{confirmTap.name}</strong> đang dùng {confirmTap.kegCode ?? 'chưa gắn keg'}. Chỉ hiển thị keg cùng loại bia còn trong kho.</p>
+        {!canReplaceTap(confirmTap) && (
+          <p className="form-error" role="alert">Chỉ được thay keg khi đã dùng trên 90% dung tích.</p>
+        )}
         {availableForCurrentTap.length > 0
           ? <label className="modal-field">
               <span>Keg trong kho</span>
@@ -87,12 +105,10 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
               </select>
             </label>
           : <p className="form-error" role="alert">Không có keg phù hợp đang trong kho.</p>}
-        {confirmTap.kegCode && confirmTap.soldMl / (confirmTap.capacityMl || 1) < .9
-          && <p className="form-hint">Keg cũ đã bán {Math.round(confirmTap.soldMl / (confirmTap.capacityMl || 1) * 100)}% dung tích. Phần bia còn lại sẽ được tính là hao hụt.</p>}
       </div>
       <footer className="modal-footer">
         <button className="button-secondary" type="button" onClick={() => { setConfirmTap(null); setSelectedKegId(''); }}>Hủy</button>
-        <button className="button-primary" type="button" disabled={!selectedKegId || busy} onClick={() => { void replaceTap(); }}>Xác nhận thay</button>
+        <button className="button-primary" type="button" disabled={!selectedKegId || !canReplaceTap(confirmTap) || busy} onClick={() => { void replaceTap(); }}>Xác nhận thay</button>
       </footer>
     </Modal>}
   </main>;

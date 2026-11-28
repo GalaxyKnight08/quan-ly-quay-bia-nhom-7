@@ -210,6 +210,8 @@ export async function handleCounterAndAdmin(
 
     const oldKegId = tapRows[0].currentKegId ? Number(tapRows[0].currentKegId) : null;
     if (oldKegId) {
+      const oldKegRows = await sql`SELECT "capacityMl" FROM "Keg" WHERE id = ${oldKegId} LIMIT 1`;
+      const capacityMl = Number(oldKegRows[0]?.capacityMl ?? 0);
       const soldRows = await sql`
         SELECT COALESCE(SUM(ol.qty * COALESCE(mi."beerVolumeMl", 0)), 0)::int AS sold_ml
         FROM "OrderLine" ol
@@ -217,6 +219,11 @@ export async function handleCounterAndAdmin(
         WHERE ol."kegId" = ${oldKegId}
       `;
       const soldMl = Math.max(0, Number(soldRows[0]?.sold_ml ?? 0));
+      if (capacityMl > 0 && soldMl / capacityMl <= 0.9) {
+        const pct = Math.round((soldMl / capacityMl) * 100);
+        err(res, 400, 'KEG_USAGE_BELOW_90', `Chỉ được thay keg khi đã dùng trên 90% dung tích (hiện tại ${pct}%).`);
+        return true;
+      }
       await sql`
         UPDATE "Keg"
         SET status = 'EMPTY', "emptiedAt" = NOW(), "soldMl" = ${soldMl}
