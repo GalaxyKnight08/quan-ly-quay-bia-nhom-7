@@ -8,11 +8,26 @@ function sendError(res: VercelResponse, status: number, code: string, message: s
 
 function getRoutePath(req: VercelRequest): string {
   const qPath = req.query.__path;
-  if (typeof qPath === 'string' && qPath.length > 0) {
-    return '/' + qPath.replace(/^\/+/, '');
+  const rawQ = Array.isArray(qPath) ? qPath.join('/') : qPath;
+  if (typeof rawQ === 'string' && rawQ.length > 0) {
+    return '/' + rawQ.replace(/^\/+/, '').replace(/^api\//, '');
   }
   const urlPath = (req.url || '/').split('?')[0];
   return urlPath.replace(/^\/api/, '') || '/';
+}
+
+function parseRequestBody(req: VercelRequest): Record<string, any> {
+  if (typeof req.body === 'object' && req.body !== null) {
+    return req.body as Record<string, any>;
+  }
+  if (typeof req.body === 'string' && req.body.trim()) {
+    try {
+      return JSON.parse(req.body) as Record<string, any>;
+    } catch {
+      return {};
+    }
+  }
+  return {};
 }
 
 async function recalcTabTotal(tabId: number) {
@@ -39,7 +54,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const sql = getSql();
   const method = (req.method || 'GET').toUpperCase();
   const path = getRoutePath(req);
-  const body = (typeof req.body === 'object' && req.body !== null ? req.body : {}) as Record<string, any>;
+  const body = parseRequestBody(req);
 
   try {
     // 1. Auth: Login

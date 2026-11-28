@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import type { VercelRequest } from '@vercel/node';
+import { resolveDbUrl } from './_db.js';
 
 export interface TokenUser {
   id: number;
@@ -8,7 +9,9 @@ export interface TokenUser {
   role: 'COUNTER' | 'SHIFT_MANAGER' | 'OWNER';
 }
 
-const SECRET = process.env.AUTH_SECRET || process.env.TEST_DATABASE_URL || 'biahoi-dev-secret';
+function getSecret(): string {
+  return process.env.AUTH_SECRET || resolveDbUrl() || 'biahoi-dev-secret';
+}
 
 function base64UrlEncode(input: string): string {
   return Buffer.from(input, 'utf8').toString('base64url');
@@ -20,7 +23,7 @@ function base64UrlDecode(input: string): string {
 
 export function signToken(user: TokenUser): string {
   const payload = base64UrlEncode(JSON.stringify({ ...user, exp: Date.now() + 7 * 24 * 60 * 60 * 1000 }));
-  const sig = createHmac('sha256', SECRET).update(payload).digest('base64url');
+  const sig = createHmac('sha256', getSecret()).update(payload).digest('base64url');
   return `${payload}.${sig}`;
 }
 
@@ -32,7 +35,7 @@ export function verifyToken(req: VercelRequest): TokenUser | null {
   if (parts.length !== 2) return null;
 
   const [payload, sig] = parts;
-  const expected = createHmac('sha256', SECRET).update(payload).digest('base64url');
+  const expected = createHmac('sha256', getSecret()).update(payload).digest('base64url');
   const sigBuf = Buffer.from(sig);
   const expectedBuf = Buffer.from(expected);
   if (sigBuf.length !== expectedBuf.length || !timingSafeEqual(sigBuf, expectedBuf)) {
