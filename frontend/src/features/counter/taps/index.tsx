@@ -28,11 +28,6 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
   const canReplaceTap = (tap: TapInfo) => !tap.kegCode || tap.soldMl / (tap.capacityMl || 1) > 0.9;
 
   const openReplaceDialog = (tap: TapInfo) => {
-    if (!canReplaceTap(tap)) {
-      const pct = Math.round((tap.soldMl / (tap.capacityMl || 1)) * 100);
-      onToast(`${tap.name} mới dùng ${pct}%, chỉ được thay keg khi đã dùng trên 90%.`);
-      return;
-    }
     const matching = availableKegs.filter((keg) => !tap.beerName || keg.beerName === tap.beerName);
     setSelectedKegId(matching[0] ? String(matching[0].id) : '');
     setConfirmTap(tap);
@@ -77,13 +72,7 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
             <div className="tap-progress"><span style={{ width: `${pct}%` }} /></div>
             <div className="tap-card-footer">
               <span>Còn khoảng {Math.max(0, Number((capLiters - soldLiters).toFixed(1)))} L ({Math.round(pct)}%)</span>
-              <button
-                className="button-secondary"
-                type="button"
-                disabled={!canReplaceTap(tap)}
-                title={canReplaceTap(tap) ? 'Thay keg mới' : 'Chỉ thay keg khi đã dùng trên 90%'}
-                onClick={() => openReplaceDialog(tap)}
-              >
+              <button className="button-secondary" type="button" onClick={() => openReplaceDialog(tap)}>
                 Thay keg
               </button>
             </div>
@@ -95,7 +84,9 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
       <div className="modal-body">
         <p><strong>{confirmTap.name}</strong> đang dùng {confirmTap.kegCode ?? 'chưa gắn keg'}. Chỉ hiển thị keg cùng loại bia còn trong kho.</p>
         {!canReplaceTap(confirmTap) && (
-          <p className="form-error" role="alert">Chỉ được thay keg khi đã dùng trên 90% dung tích.</p>
+          <p className="form-error" role="alert">
+            Cảnh báo: Keg hiện tại mới dùng {Math.round((confirmTap.soldMl / (confirmTap.capacityMl || 1)) * 100)}%, chỉ được thay keg khi đã dùng trên 90%.
+          </p>
         )}
         {availableForCurrentTap.length > 0
           ? <label className="modal-field">
