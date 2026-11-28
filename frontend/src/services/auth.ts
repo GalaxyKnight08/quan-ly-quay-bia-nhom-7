@@ -1,13 +1,13 @@
 import { apiRequest } from './client.ts';
 import { USE_MOCK } from '../lib/config.ts';
 import { getStoredSession } from '../lib/storage.ts';
-import type { AuthSession, User, UserRole } from '../types/index.ts';
+import type { AuthSession, BackendRole, User, UserRole } from '../types/index.ts';
 
 interface ApiUser {
   id: number;
   fullName: string;
   email: string;
-  role: 'COUNTER' | 'SHIFT_MANAGER' | 'OWNER' | UserRole;
+  role: BackendRole | UserRole;
 }
 
 interface LoginResponse {
@@ -15,7 +15,7 @@ interface LoginResponse {
   user: ApiUser | User;
 }
 
-const roles: Record<ApiUser['role'], UserRole> = {
+const roles: Record<BackendRole | UserRole, UserRole> = {
   COUNTER: 'staff',
   SHIFT_MANAGER: 'manager',
   OWNER: 'owner',
@@ -24,9 +24,15 @@ const roles: Record<ApiUser['role'], UserRole> = {
   owner: 'owner'
 };
 
-const mapUser = (user: ApiUser | User): User => 'name' in user
-  ? user
-  : { name: user.fullName, email: user.email, role: roles[user.role] };
+function mapUser(user: ApiUser | User): User {
+  if ('name' in user) return user;
+  return {
+    id: user.id,
+    name: user.fullName,
+    email: user.email,
+    role: roles[user.role]
+  };
+}
 
 export async function login(email: string, password: string): Promise<AuthSession> {
   if (USE_MOCK) return (await import('../mocks/auth.ts')).mockLogin(email, password);

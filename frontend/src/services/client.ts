@@ -21,8 +21,12 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
 
   const session = getStoredSession();
   const headers = new Headers(options.headers);
-  if (!headers.has('Content-Type') && options.body) headers.set('Content-Type', 'application/json');
-  if (session?.token) headers.set('Authorization', `Bearer ${session.token}`);
+  if (!headers.has('Content-Type') && options.body) {
+    headers.set('Content-Type', 'application/json');
+  }
+  if (session?.token) {
+    headers.set('Authorization', `Bearer ${session.token}`);
+  }
 
   const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
   if (response.status === 204) {
@@ -30,11 +34,28 @@ export async function apiRequest<T>(path: string, options: RequestInit = {}): Pr
     return undefined as T;
   }
 
-  const payload: unknown = await response.json();
+  const text = await response.text();
+  let payload: unknown = undefined;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      payload = undefined;
+    }
+  }
+
   if (!response.ok) {
-    if (response.status === 401) clearStoredSession();
-    const error = (payload as { error?: { code?: string; message?: string; details?: unknown } }).error;
-    throw new ApiError(error?.message ?? 'Yêu cầu không thành công.', response.status, error?.code, error?.details);
+    if (response.status === 401 && path !== '/auth/login') {
+      clearStoredSession();
+      window.dispatchEvent(new CustomEvent('auth:expired'));
+    }
+    const error = (payload as { error?: { code?: string; message?: string; details?: unknown } } | undefined)?.error;
+    throw new ApiError(
+      error?.message ?? 'Yêu cầu không thành công.',
+      response.status,
+      error?.code,
+      error?.details
+    );
   }
 
   return payload as T;

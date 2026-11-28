@@ -26,6 +26,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       .catch((loadError: unknown) => {
         if (active) {
+          clearStoredSession();
           setUser(null);
           setError(loadError instanceof Error ? loadError.message : 'Không thể khôi phục phiên đăng nhập.');
         }
@@ -33,7 +34,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .finally(() => {
         if (active) setLoading(false);
       });
-    return () => { active = false; };
+
+    const handleExpired = () => {
+      setUser(null);
+      setError('Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.');
+    };
+    window.addEventListener('auth:expired', handleExpired);
+
+    return () => {
+      active = false;
+      window.removeEventListener('auth:expired', handleExpired);
+    };
   }, []);
 
   const login = useCallback(async (email: string, password: string) => {

@@ -1,187 +1,285 @@
 import { apiRequest } from './client.ts';
-import { USE_MOCK } from '../lib/config.ts';
-import type { AdjustmentAction, AdjustmentReason, CompletedBill, DiningTable, MenuItem, OrderLine, PaymentDetails, PosData } from '../types/index.ts';
+import {
+  ADJUSTMENT_REASON_CODES,
+  type Area,
+  type CompletedBill,
+  type KitchenTicket,
+  type LineType,
+  type MenuItem,
+  type OrderAdjustment,
+  type OrderLine,
+  type OrderRound,
+  type PaymentDetails,
+  type PosData,
+  type ProvisionalBill,
+  type ShiftSummaryBrief,
+  type TabDetail,
+  type VietQrInfo
+} from '../types/index.ts';
 
-interface ApiArea {
-  id: string | number;
-  name: string;
-  tables?: Array<{ id: number; code?: string }>;
-}
-
-interface TabSummary {
+interface TabSummaryApiResponse {
   occupied: number;
   totalTables: number;
   openAmount: number;
+  shift: ShiftSummaryBrief | null;
   tables: Array<{
     tableId: number;
-    areaId: string | number;
     code: string;
+    areaId: number;
     status: 'EMPTY' | 'OCCUPIED' | 'PROVISIONAL_PRINTED';
     tabId?: number;
-    billNo?: string;
     total?: number;
-    openedAt?: string;
     guestCount?: number | null;
-    provisionalCount?: number;
-    rounds?: DiningTable['rounds'];
+    openedAt?: string;
   }>;
 }
 
-interface ApiBill {
-  billNo: string;
-  subtotal: number;
-  discount: number;
-  total: number;
-  paid: number;
-  change: number;
-  paidAt: string;
-  lines: Array<{
-    id?: number | string;
+interface MenuGroupApi {
+  id: number;
+  name: string;
+  items: Array<{
+    id: number;
     name: string;
-    qty: number;
-    unitPrice: number;
-    lineType?: string;
-    reason?: string;
-    note?: string | null;
+    shortcut: string;
+    unit: string;
+    price: number;
+    regularPrice: number;
+    isHappyHour: boolean;
+    available: boolean;
+    stationId: number;
+    stationName: string;
+    beerVolumeMl: number | null;
   }>;
 }
 
-const reasonCodes: Record<AdjustmentReason, string> = {
-  'Khách đổi ý': 'CUSTOMER_CHANGED_MIND',
-  'Bếp hết món': 'OUT_OF_STOCK',
-  'Nhập nhầm': 'WRONG_ENTRY',
-  'Món lỗi': 'DEFECTIVE',
-  'Khác': 'OTHER'
-};
+interface TabDetailApi {
+  id: number;
+  billNo: string;
+  status: 'OPEN' | 'PAID' | 'MERGED';
+  table: { id: number; code: string; areaId: number; areaName: string };
+  guestCount: number | null;
+  openedAt: string;
+  openedBy: { id: number; fullName: string };
+  closedAt: string | null;
+  mergedIntoId: number | null;
+  provisionalCount: number;
+  subtotal: number;
+  billDiscount: number;
+  total: number;
+  rounds: Array<{
+    id: number;
+    createdAt: string;
+    createdBy: { id: number; fullName: string };
+    lines: Array<{
+      id: number;
+      menuItemId: number;
+      name: string;
+      unit: string;
+      stationId: number;
+      stationName: string;
+      qty: number;
+      unitPrice: number;
+      amount: number;
+      note: string | null;
+      lineType: LineType;
+      refLineId: number | null;
+      reason: string | null;
+      requestedBy: { id: number; fullName: string } | null;
+      approvedBy: { id: number; fullName: string } | null;
+      createdAt: string;
+      remainingQty?: number;
+      discountAmount?: number;
+      netAmount?: number;
+    }>;
+  }>;
+}
 
-async function mockService() {
-  return (await import('../mocks/tabs.ts')).posService;
+export interface SendRoundResponse {
+  round: { id: number; tabId: number; createdAt: string; createdBy: { id: number; fullName: string } };
+  tickets: KitchenTicket[];
+  tabTotal: number;
+}
+
+function mapOrderLine(line: TabDetailApi['rounds'][number]['lines'][number]): OrderLine {
+  return {
+    id: line.id,
+    menuItemId: line.menuItemId,
+    name: line.name,
+    unit: line.unit,
+    stationId: line.stationId,
+    station: line.stationName,
+    quantity: line.qty,
+    price: line.unitPrice,
+    amount: line.amount,
+    note: line.note,
+    lineType: line.lineType,
+    refLineId: line.refLineId,
+    reason: line.reason,
+    requestedBy: line.requestedBy,
+    approvedBy: line.approvedBy,
+    createdAt: line.createdAt,
+    remainingQty: line.remainingQty,
+    discountAmount: line.discountAmount,
+    netAmount: line.netAmount
+  };
+}
+
+function mapRound(round: TabDetailApi['rounds'][number]): OrderRound {
+  return {
+    id: round.id,
+    sentAt: round.createdAt,
+    staffName: round.createdBy.fullName,
+    lines: round.lines.map(mapOrderLine)
+  };
 }
 
 export async function getPosData(): Promise<PosData> {
-  if (USE_MOCK) return (await mockService()).getData();
-
   const [summary, areasResponse] = await Promise.all([
-    apiRequest<TabSummary>('/tabs/summary'),
-    apiRequest<ApiArea[]>('/areas?include=tables')
+    apiRequest<TabSummaryApiResponse>('/tabs/summary'),
+    apiRequest<Area[]>('/areas?include=tables')
   ]);
+
   return {
     areas: areasResponse.map((area) => ({
-      id: String(area.id),
+      id: area.id,
       name: area.name,
-      firstTable: area.tables?.[0]?.id ?? 0,
-      count: area.tables?.length ?? 0
+      count: area.tables?.length ?? summary.tables.filter((t) => t.areaId === area.id).length
     })),
     tables: summary.tables.map((table) => ({
       id: table.tableId,
-      billNo: table.billNo,
-      areaId: String(table.areaId),
+      code: table.code,
+      areaId: table.areaId,
       status: table.status === 'EMPTY' ? 'empty' : table.status === 'PROVISIONAL_PRINTED' ? 'provisional' : 'occupied',
+      tabId: table.tabId ?? null,
       guestCount: table.guestCount ?? null,
       openedAt: table.openedAt ?? null,
-      total: table.total ?? 0,
-      provisionalCount: table.provisionalCount,
-      rounds: table.rounds ?? []
+      total: table.total ?? 0
     })),
-    completedBills: []
+    occupied: summary.occupied,
+    totalTables: summary.totalTables,
+    openAmount: summary.openAmount,
+    shift: summary.shift ?? null
   };
 }
 
 export async function getMenu(): Promise<MenuItem[]> {
-  if (USE_MOCK) return (await import('../mocks/tabs.ts')).MENU;
-  return apiRequest<MenuItem[]>('/menu');
-}
-
-export async function openTable(tableId: number, guestCount: number | null): Promise<PosData> {
-  if (USE_MOCK) return (await mockService()).openTable(tableId, guestCount);
-  await apiRequest('/tabs', { method: 'POST', body: JSON.stringify({ tableId, guestCount }) });
-  return getPosData();
-}
-
-export async function addRound(tableId: number, lines: OrderLine[], staffName: string): Promise<PosData> {
-  if (USE_MOCK) return (await mockService()).addRound(tableId, lines, staffName);
-  await apiRequest(`/tabs/${tableId}/rounds`, {
-    method: 'POST',
-    body: JSON.stringify({ items: lines.map((line) => ({ menuItemId: line.id, qty: line.quantity, note: line.note ?? null })) })
-  });
-  return getPosData();
-}
-
-export async function markProvisional(tableId: number): Promise<PosData> {
-  if (USE_MOCK) return (await mockService()).markProvisional(tableId);
-  await apiRequest(`/tabs/${tableId}/provisional`, { method: 'POST' });
-  return getPosData();
-}
-
-export async function moveTable(sourceId: number, targetId: number, merge: boolean): Promise<PosData> {
-  if (USE_MOCK) return (await mockService()).moveTable(sourceId, targetId, merge);
-  await apiRequest(`/tabs/${sourceId}/${merge ? 'merge' : 'move'}`, {
-    method: 'POST',
-    body: JSON.stringify({ targetTableId: targetId })
-  });
-  return getPosData();
-}
-
-export async function adjustOrderLine(
-  tableId: number,
-  roundId: string,
-  lineId: string,
-  action: AdjustmentAction,
-  quantity: number,
-  discountAmount = 0,
-  reason: AdjustmentReason = 'Khách đổi ý',
-  note = '',
-  approverPin?: string
-): Promise<PosData> {
-  if (USE_MOCK) {
-    return (await mockService()).adjustOrderLine(tableId, roundId, lineId, action, quantity, discountAmount, reason, note);
-  }
-  const path = `/order-lines/${lineId}/${action}`;
-  await apiRequest(path, {
-    method: 'POST',
-    body: JSON.stringify({
-      qty: quantity,
-      discountAmount: action === 'discount' ? discountAmount : undefined,
-      reason: reasonCodes[reason],
-      note: note || null,
-      approverPin: approverPin || null
-    })
-  });
-  return getPosData();
-}
-
-export async function payTable(tableId: number, payment: PaymentDetails): Promise<{ data: PosData; receipt: CompletedBill }> {
-  if (USE_MOCK) {
-    const service = await mockService();
-    const data = service.closeTable(tableId, payment);
-    return { data, receipt: data.completedBills[0] };
-  }
-  const bill = await apiRequest<ApiBill>(`/tabs/${tableId}/pay`, {
-    method: 'POST',
-    body: JSON.stringify({
-      billDiscount: { type: payment.discountType ?? 'AMOUNT', value: payment.discountValue ?? payment.discount },
-      approverPin: payment.approverPin,
-      payments: payment.payments.map((entry) => ({ method: entry.method, amount: entry.amount }))
-    })
-  });
-  const receipt: CompletedBill = {
-    billNo: bill.billNo,
-    tableId,
-    paidAt: bill.paidAt,
-    subtotal: bill.subtotal,
-    discount: bill.discount,
-    total: bill.total,
-    change: bill.change,
-    payments: payment.payments,
-    lines: bill.lines.map((line, index) => ({
-      id: String(line.id ?? index),
-      name: line.name,
-      quantity: line.qty,
-      price: line.unitPrice,
-      adjustment: line.lineType !== undefined && line.lineType !== 'ITEM',
-      reason: line.reason,
-      note: line.note ?? undefined
+  const groups = await apiRequest<MenuGroupApi[]>('/menu');
+  return groups.flatMap((group) =>
+    group.items.map((item) => ({
+      id: item.id,
+      name: item.name,
+      shortcut: item.shortcut,
+      unit: item.unit,
+      category: group.name,
+      groupId: group.id,
+      price: item.price,
+      regularPrice: item.regularPrice,
+      isHappyHour: item.isHappyHour,
+      available: item.available,
+      stationId: item.stationId,
+      station: item.stationName,
+      beerVolumeMl: item.beerVolumeMl
     }))
+  );
+}
+
+export async function getTabDetail(tabId: number): Promise<TabDetail> {
+  const detail = await apiRequest<TabDetailApi>(`/tabs/${tabId}`);
+  return {
+    id: detail.id,
+    billNo: detail.billNo,
+    status: detail.status,
+    table: detail.table,
+    guestCount: detail.guestCount,
+    openedAt: detail.openedAt,
+    openedBy: detail.openedBy,
+    closedAt: detail.closedAt,
+    mergedIntoId: detail.mergedIntoId,
+    provisionalCount: detail.provisionalCount,
+    subtotal: detail.subtotal,
+    billDiscount: detail.billDiscount,
+    total: detail.total,
+    rounds: detail.rounds.map(mapRound)
   };
-  return { data: await getPosData(), receipt };
+}
+
+export async function openTable(tableId: number, guestCount: number | null) {
+  return apiRequest<{ id: number; tableId: number; guestCount: number | null; status: string; openedAt: string }>(
+    '/tabs',
+    {
+      method: 'POST',
+      body: JSON.stringify({ tableId, guestCount })
+    }
+  );
+}
+
+export async function addRound(
+  tabId: number,
+  items: Array<{ menuItemId: number; qty: number; note?: string | null }>
+): Promise<SendRoundResponse> {
+  return apiRequest<SendRoundResponse>(`/tabs/${tabId}/rounds`, {
+    method: 'POST',
+    body: JSON.stringify({ items })
+  });
+}
+
+export async function markProvisional(tabId: number): Promise<ProvisionalBill> {
+  return apiRequest<ProvisionalBill>(`/tabs/${tabId}/provisional`, {
+    method: 'POST'
+  });
+}
+
+export async function moveTable(tabId: number, targetTableId: number, merge: boolean) {
+  return apiRequest(`/tabs/${tabId}/${merge ? 'merge' : 'move'}`, {
+    method: 'POST',
+    body: JSON.stringify({ targetTableId })
+  });
+}
+
+export async function adjustOrderLine(adjustment: OrderAdjustment) {
+  const reason = ADJUSTMENT_REASON_CODES[adjustment.reason];
+  const note = adjustment.note.trim() || null;
+  const approverPin = adjustment.approverPin?.trim();
+
+  if (adjustment.action === 'void') {
+    return apiRequest(`/order-lines/${adjustment.lineId}/void`, {
+      method: 'POST',
+      body: JSON.stringify({
+        qty: adjustment.quantity,
+        reason,
+        note,
+        ...(approverPin ? { approverPin } : {})
+      })
+    });
+  }
+
+  return apiRequest(`/order-lines/${adjustment.lineId}/discount`, {
+    method: 'POST',
+    body: JSON.stringify({
+      type: adjustment.discountType,
+      value: adjustment.discountValue,
+      reason,
+      note,
+      ...(approverPin ? { approverPin } : {})
+    })
+  });
+}
+
+export async function getVietQr(tabId: number, amount?: number): Promise<VietQrInfo> {
+  const query = amount !== undefined && amount > 0 ? `?amount=${Math.round(amount)}` : '';
+  return apiRequest<VietQrInfo>(`/tabs/${tabId}/vietqr${query}`);
+}
+
+export async function payTable(tabId: number, payment: PaymentDetails): Promise<CompletedBill> {
+  const payload = {
+    ...(payment.billDiscount && payment.billDiscount.value > 0
+      ? { billDiscount: payment.billDiscount }
+      : {}),
+    ...(payment.approverPin?.trim() ? { approverPin: payment.approverPin.trim() } : {}),
+    payments: payment.payments
+  };
+  return apiRequest<CompletedBill>(`/tabs/${tabId}/pay`, {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
 }
