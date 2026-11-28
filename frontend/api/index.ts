@@ -2,6 +2,8 @@ import bcrypt from 'bcryptjs';
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getSql } from './_db.js';
 import { signToken, verifyToken } from './_auth.js';
+import { handleReports } from './_reports.js';
+import { handleCounterAndAdmin } from './_admin.js';
 
 function sendError(res: VercelResponse, status: number, code: string, message: string, details?: unknown) {
   return res.status(status).json({ error: { code, message, ...(details !== undefined ? { details } : {}) } });
@@ -595,130 +597,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       });
     }
 
-    // 12. Reports (from real Prisma tables)
-    if (path === '/reports/today' && method === 'GET') {
-      const paidRows = await sql`
-        SELECT
-          COALESCE(SUM(line_sum - t."billDiscount"), 0)::int AS revenue,
-          COUNT(*)::int AS bills
-        FROM "Tab" t
-        LEFT JOIN (
-          SELECT r."tabId", COALESCE(SUM(ol.qty * ol."unitPrice"), 0)::int AS line_sum
-          FROM "OrderRound" r
-          JOIN "OrderLine" ol ON ol."roundId" = r.id
-          GROUP BY r."tabId"
-        ) s ON s."tabId" = t.id
-        WHERE t.status = 'PAID'
-          AND (t."closedAt" AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
-      `;
-      const openRows = await sql`
-        SELECT
-          COALESCE(SUM(COALESCE(s.line_sum, 0) - t."billDiscount"), 0)::int AS open_amount,
-          COUNT(*)::int AS occupied
-        FROM "Tab" t
-        LEFT JOIN (
-          SELECT r."tabId", COALESCE(SUM(ol.qty * ol."unitPrice"), 0)::int AS line_sum
-          FROM "OrderRound" r
-          JOIN "OrderLine" ol ON ol."roundId" = r.id
-          GROUP BY r."tabId"
-        ) s ON s."tabId" = t.id
-        WHERE t.status = 'OPEN' AND t."closedAt" IS NULL
-      `;
-      const tableCountRows = await sql`SELECT COUNT(*)::int AS total FROM "DiningTable" WHERE active = true`;
-      return res.status(200).json({
-        revenue: paidRows[0]?.revenue ?? 0,
-        bills: paidRows[0]?.bills ?? 0,
-        openAmount: openRows[0]?.open_amount ?? 0,
-        occupiedTables: openRows[0]?.occupied ?? 0,
-        totalTables: tableCountRows[0]?.total ?? 0
-      });
-    }
-
-    if (path === '/reports/keg-loss' && method === 'GET') {
-      const threshold = Number(req.query.threshold || 5);
-      const kegs = await sql`
-        SELECT k.id AS "kegId", k.code, k."beerName", COALESCE(t.name, '—') AS "tapName",
-               k."capacityMl", COALESCE(k."soldMl", 0) AS "soldMl",
-               k."tappedAt", k."emptiedAt"
-        FROM "Keg" k
-        LEFT JOIN "Tap" t ON t.id = k."tapId"
-        WHERE k.status = 'EMPTY'
-        ORDER BY k."emptiedAt" DESC
-      `;
-      let totalLossMl = 0;
-      const mapped = kegs.map((k) => {
-        const cap = Number(k.capacityMl);
-        const sold = Number(k.soldMl);
-        const lossMl = Math.max(0, cap - sold);
-        totalLossMl += lossMl;
-        const lossPercent = cap > 0 ? Number(((lossMl / cap) * 100).toFixed(1)) : 0;
-        return {
-          kegId: Number(k.kegId),
-          code: String(k.code),
-          beerName: String(k.beerName),
-          tapName: String(k.tapName),
-          capacityMl: cap,
-          soldMl: sold,
-          lossMl,
-          lossPercent,
-          tappedAt: k.tappedAt ? new Date(k.tappedAt as string).toISOString() : '',
-          emptiedAt: k.emptiedAt ? new Date(k.emptiedAt as string).toISOString() : '',
-          overThreshold: lossPercent > threshold
-        };
-      });
-      return res.status(200).json({
-        threshold,
-        totalLossLiters: Number((totalLossMl / 1000).toFixed(2)),
-        totalLossAmount: Math.round((totalLossMl / 500) * 15000),
-        kegs: mapped
-      });
-    }
-
-    if (path === '/reports/voids' && method === 'GET') {
-      const rows = await sql`
-        SELECT ol.id, CONCAT('Bàn ', dt.code) AS "table", mi.name AS item, ol.qty AS quantity,
-               ABS(ol.qty * ol."unitPrice")::int AS amount, COALESCE(ol.reason, 'OTHER') AS reason
-        FROM "OrderLine" ol
-        JOIN "OrderRound" r ON r.id = ol."roundId"
-        JOIN "Tab" t ON t.id = r."tabId"
-        JOIN "DiningTable" dt ON dt.id = t."tableId"
-        JOIN "MenuItem" mi ON mi.id = ol."menuItemId"
-        WHERE ol."lineType" IN ('VOID', 'DISCOUNT')
-        ORDER BY ol.id DESC LIMIT 50
-      `;
-      return res.status(200).json(rows);
-    }
-
-    if (path === '/reports/top-items' && method === 'GET') {
-      const rows = await sql`
-        SELECT ROW_NUMBER() OVER (ORDER BY SUM(ol.qty * ol."unitPrice") DESC)::int AS id,
-               mi.name, SUM(ol.qty)::int AS quantity, SUM(ol.qty * ol."unitPrice")::int AS revenue
-        FROM "OrderLine" ol
-        JOIN "MenuItem" mi ON mi.id = ol."menuItemId"
-        WHERE ol."lineType" = 'NORMAL'
-        GROUP BY mi.name
-        ORDER BY revenue DESC LIMIT 10
-      `;
-      return res.status(200).json(rows);
-    }
-
-    if (path === '/reports/hourly' && method === 'GET') {
-      const rows = await sql`
-        SELECT EXTRACT(HOUR FROM t."closedAt" AT TIME ZONE 'Asia/Ho_Chi_Minh')::int AS hour,
-               COALESCE(SUM(s.line_sum - t."billDiscount"), 0)::int AS revenue
-        FROM "Tab" t
-        LEFT JOIN (
-          SELECT r."tabId", COALESCE(SUM(ol.qty * ol."unitPrice"), 0)::int AS line_sum
-          FROM "OrderRound" r
-          JOIN "OrderLine" ol ON ol."roundId" = r.id
-          GROUP BY r."tabId"
-        ) s ON s."tabId" = t.id
-        WHERE t.status = 'PAID'
-          AND (t."closedAt" AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
-        GROUP BY 1 ORDER BY 1
-      `;
-      return res.status(200).json(rows);
-    }
+    // 12. Reports & Counter Shifts/Taps & Admin CRUD
+    if (await handleReports(path, method, req, res)) return;
+    if (await handleCounterAndAdmin(path, method, body, authUser, res)) return;
 
     return sendError(res, 404, 'NOT_FOUND', `Không tìm thấy API: ${method} ${path}`);
   } catch (err) {

@@ -29,10 +29,15 @@ export interface AuthSession {
 
 export interface ReportSummary {
   revenue: number;
+  yesterdayRevenue?: number;
   openAmount: number;
   occupiedTables: number;
   totalTables: number;
   bills: number;
+  cashRevenue?: number;
+  transferRevenue?: number;
+  hourly?: Array<{ hour: number; revenue: number }>;
+  yesterdayHourly?: Array<{ hour: number; revenue: number }>;
 }
 
 export interface ReportKegLoss {
@@ -49,9 +54,43 @@ export interface ReportVoid {
 
 export interface ReportTopItems {
   id: number;
+  rank?: number;
   name: string;
   quantity: number;
   revenue: number;
+  share?: string;
+}
+
+export interface ReportTopItemsResponse {
+  items: ReportTopItems[];
+  hourly: Array<{ hour: number; revenue: number }>;
+}
+
+export interface ShiftInfo {
+  id: number;
+  staffName: string;
+  openedAt: string;
+  openingCash: number;
+  cashSales: number;
+  transferSales: number;
+  bills: number;
+}
+
+export interface TapInfo {
+  id: number;
+  name: string;
+  kegId: number | null;
+  kegCode: string | null;
+  beerName: string | null;
+  capacityMl: number;
+  soldMl: number;
+}
+
+export interface AvailableKeg {
+  id: number;
+  code: string;
+  beerName: string;
+  capacityMl: number;
 }
 
 export interface Area {

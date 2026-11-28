@@ -1,77 +1,99 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Modal } from '../../../components/shared/Modal.tsx';
-
-interface Tap {
-  name: string;
-  keg: string;
-  beer: string;
-  sold: number;
-  capacity: number;
-}
-
-interface WarehouseKeg {
-  code: string;
-  beer: string;
-  capacity: number;
-  status: 'Trong kho' | 'Đang dùng' | 'Đã hết';
-}
+import { counterApi } from '../../../services/counter.ts';
+import type { AvailableKeg, TapInfo } from '../../../types/index.ts';
 
 export function TapPage({ onToast }: { onToast: (message: string) => void }) {
-  const [taps, setTaps] = useState<Tap[]>([
-    { name: 'Vòi 1', keg: 'KEG-0008', beer: 'Bia hơi Hà Nội', sold: 46, capacity: 50 },
-    { name: 'Vòi 2', keg: 'KEG-0006', beer: 'Bia hơi Hải Phòng', sold: 27, capacity: 30 },
-    { name: 'Vòi 3', keg: 'Chưa gắn keg', beer: '—', sold: 0, capacity: 50 }
-  ]);
-  const [warehouseKegs, setWarehouseKegs] = useState<WarehouseKeg[]>([
-    { code: 'KEG-0009', beer: 'Bia hơi Hà Nội', capacity: 50, status: 'Trong kho' },
-    { code: 'KEG-0010', beer: 'Bia hơi Hải Phòng', capacity: 30, status: 'Trong kho' }
-  ]);
-  const [confirmTap, setConfirmTap] = useState<number | null>(null);
-  const [selectedKegCode, setSelectedKegCode] = useState('');
-  const openReplaceDialog = (index: number) => {
-    const currentTap = taps[index];
-    const available = warehouseKegs.filter((keg) => keg.status === 'Trong kho'
-      && (currentTap.beer === '—' || keg.beer === currentTap.beer));
-    setSelectedKegCode(available[0]?.code ?? '');
-    setConfirmTap(index);
+  const [taps, setTaps] = useState<TapInfo[]>([]);
+  const [availableKegs, setAvailableKegs] = useState<AvailableKeg[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [confirmTap, setConfirmTap] = useState<TapInfo | null>(null);
+  const [selectedKegId, setSelectedKegId] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const loadTaps = useCallback(async () => {
+    try {
+      const res = await counterApi.getTaps();
+      setTaps(res.taps);
+      setAvailableKegs(res.availableKegs);
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : 'Không thể tải danh sách vòi bia.');
+    } finally {
+      setLoading(false);
+    }
+  }, [onToast]);
+
+  useEffect(() => { void loadTaps(); }, [loadTaps]);
+
+  const openReplaceDialog = (tap: TapInfo) => {
+    const matching = availableKegs.filter((keg) => !tap.beerName || keg.beerName === tap.beerName);
+    setSelectedKegId(matching[0] ? String(matching[0].id) : '');
+    setConfirmTap(tap);
   };
-  const replaceTap = (index: number) => {
-    const selectedKeg = warehouseKegs.find((keg) => keg.code === selectedKegCode && keg.status === 'Trong kho');
-    if (!selectedKeg) return;
-    setTaps((current) => current.map((item, itemIndex) => itemIndex === index
-      ? { ...item, keg: selectedKeg.code, beer: selectedKeg.beer, sold: 0, capacity: selectedKeg.capacity }
-      : item));
-    setWarehouseKegs((current) => current.map((keg) => keg.code === selectedKeg.code
-      ? { ...keg, status: 'Đang dùng' }
-      : keg.code === taps[index].keg
-        ? { ...keg, status: 'Đã hết' }
-        : keg));
-    setConfirmTap(null);
-    setSelectedKegCode('');
-    onToast(`Đã thay ${selectedKeg.code} cho ${taps[index].name}.`);
+
+  const replaceTap = async () => {
+    if (!confirmTap || !selectedKegId) return;
+    setBusy(true);
+    try {
+      await counterApi.changeTapKeg(confirmTap.id, Number(selectedKegId));
+      const chosen = availableKegs.find((k) => String(k.id) === selectedKegId);
+      onToast(`Đã thay ${chosen?.code ?? 'keg mới'} cho ${confirmTap.name}.`);
+      setConfirmTap(null);
+      setSelectedKegId('');
+      await loadTaps();
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : 'Không thể thay keg.');
+    } finally {
+      setBusy(false);
+    }
   };
-  const availableForCurrentTap = confirmTap === null ? [] : warehouseKegs.filter((keg) =>
-    keg.status === 'Trong kho'
-    && (taps[confirmTap].beer === '—' || keg.beer === taps[confirmTap].beer));
+
+  const availableForCurrentTap = !confirmTap
+    ? []
+    : availableKegs.filter((keg) => !confirmTap.beerName || keg.beerName === confirmTap.beerName);
 
   return <main className="page-content feature-content">
-    <div className="page-heading"><div><span className="eyebrow">Phân hệ Quầy</span><h1>Vòi bia & thay keg</h1><p>FR-10 · Theo dõi keg đang dùng và thể tích bia đã bán</p></div></div>
-    <div className="tap-grid">{taps.map((tap, index) => <article className="panel tap-card" key={tap.name}><header><span className="tap-icon"><i className="icon fa-solid fa-beer-mug-empty" /></span><div><h2>{tap.name}</h2><p>{tap.beer} · {tap.keg}</p></div><span className="status-pill">{tap.keg === 'Chưa gắn keg' ? 'Sẵn sàng' : 'Đang dùng'}</span></header><div className="tap-progress-label"><span>Đã bán</span><strong>{tap.sold} / {tap.capacity} L</strong></div><div className="tap-progress"><span style={{ width: `${Math.min(100, tap.sold / tap.capacity * 100)}%` }} /></div><div className="tap-card-footer"><span>Còn khoảng {Math.max(0, tap.capacity - tap.sold)} L</span><button className="button-secondary" type="button" onClick={() => openReplaceDialog(index)}>Thay keg</button></div></article>)}</div>
-    {confirmTap !== null && <Modal title="Chọn keg thay mới" onClose={() => setConfirmTap(null)}>
+    <div className="page-heading"><div><span className="eyebrow">Phân hệ Quầy</span><h1>Vòi bia & thay keg</h1><p>FR-10 · Theo dõi keg đang dùng và thể tích bia đã bán từ Neon DB</p></div></div>
+    {loading ? <p>Đang tải danh sách vòi bia...</p> : (
+      <div className="tap-grid">
+        {taps.map((tap) => {
+          const soldLiters = Number((tap.soldMl / 1000).toFixed(1));
+          const capLiters = Math.round(tap.capacityMl / 1000) || 50;
+          const pct = Math.min(100, (tap.soldMl / (tap.capacityMl || 1)) * 100);
+          return <article className="panel tap-card" key={tap.id}>
+            <header>
+              <span className="tap-icon"><i className="icon fa-solid fa-beer-mug-empty" /></span>
+              <div><h2>{tap.name}</h2><p>{tap.beerName ?? '—'} · {tap.kegCode ?? 'Chưa gắn keg'}</p></div>
+              <span className="status-pill">{tap.kegCode ? 'Đang dùng' : 'Sẵn sàng'}</span>
+            </header>
+            <div className="tap-progress-label"><span>Đã bán</span><strong>{soldLiters} / {capLiters} L</strong></div>
+            <div className="tap-progress"><span style={{ width: `${pct}%` }} /></div>
+            <div className="tap-card-footer">
+              <span>Còn khoảng {Math.max(0, Number((capLiters - soldLiters).toFixed(1)))} L</span>
+              <button className="button-secondary" type="button" onClick={() => openReplaceDialog(tap)}>Thay keg</button>
+            </div>
+          </article>;
+        })}
+      </div>
+    )}
+    {confirmTap && <Modal title="Chọn keg thay mới" onClose={() => setConfirmTap(null)}>
       <div className="modal-body">
-        <p><strong>{taps[confirmTap].name}</strong> đang dùng {taps[confirmTap].keg}. Chỉ hiển thị keg cùng loại bia còn trong kho.</p>
+        <p><strong>{confirmTap.name}</strong> đang dùng {confirmTap.kegCode ?? 'chưa gắn keg'}. Chỉ hiển thị keg cùng loại bia còn trong kho.</p>
         {availableForCurrentTap.length > 0
           ? <label className="modal-field">
               <span>Keg trong kho</span>
-              <select value={selectedKegCode} onChange={(event) => setSelectedKegCode(event.target.value)}>
-                {availableForCurrentTap.map((keg) => <option key={keg.code} value={keg.code}>{keg.code} · {keg.beer} · {keg.capacity} L</option>)}
+              <select value={selectedKegId} onChange={(event) => setSelectedKegId(event.target.value)}>
+                {availableForCurrentTap.map((keg) => <option key={keg.id} value={keg.id}>{keg.code} · {keg.beerName} · {Math.round(keg.capacityMl / 1000)} L</option>)}
               </select>
             </label>
           : <p className="form-error" role="alert">Không có keg phù hợp đang trong kho.</p>}
-        {taps[confirmTap].keg !== 'Chưa gắn keg' && taps[confirmTap].sold / taps[confirmTap].capacity < .9
-          && <p>Keg cũ đã bán {Math.round(taps[confirmTap].sold / taps[confirmTap].capacity * 100)}% dung tích. Phần bia còn lại sẽ được tính là hao hụt.</p>}
+        {confirmTap.kegCode && confirmTap.soldMl / (confirmTap.capacityMl || 1) < .9
+          && <p className="form-hint">Keg cũ đã bán {Math.round(confirmTap.soldMl / (confirmTap.capacityMl || 1) * 100)}% dung tích. Phần bia còn lại sẽ được tính là hao hụt.</p>}
       </div>
-      <footer className="modal-footer"><button className="button-secondary" type="button" onClick={() => { setConfirmTap(null); setSelectedKegCode(''); }}>Hủy</button><button className="button-primary" type="button" disabled={!selectedKegCode} onClick={() => replaceTap(confirmTap)}>Xác nhận thay</button></footer>
+      <footer className="modal-footer">
+        <button className="button-secondary" type="button" onClick={() => { setConfirmTap(null); setSelectedKegId(''); }}>Hủy</button>
+        <button className="button-primary" type="button" disabled={!selectedKegId || busy} onClick={() => { void replaceTap(); }}>Xác nhận thay</button>
+      </footer>
     </Modal>}
   </main>;
 }

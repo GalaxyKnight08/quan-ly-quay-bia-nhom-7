@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getMenu, getPosData, openTable, addRound, markProvisional, moveTable, adjustOrderLine, payTable } from '../../../services/tabs.ts';
+import { counterApi } from '../../../services/counter.ts';
 import { formatMoney } from '../../../lib/format.ts';
 import { can } from '../../../lib/permissions.ts';
 import { useAuth } from '../../../hooks/use-auth.ts';
@@ -40,13 +41,14 @@ export function DashboardPage() {
     let active = true;
     const refresh = async () => {
       try {
-        const [nextData, nextMenu] = await Promise.all([getPosData(), getMenu()]);
+        const [nextData, nextMenu, shiftRes] = await Promise.all([getPosData(), getMenu(), counterApi.getCurrentShift().catch(() => ({ current: null }))]);
         if (active) {
           nextData.tables.forEach((table) => {
             table.provisionalCount = Math.max(table.provisionalCount ?? 0, provisionalCounts.current[table.id] ?? 0);
           });
           setData(nextData);
           setMenuItems(nextMenu);
+          setShiftOpen(Boolean(shiftRes.current));
         }
       } catch (error) {
         if (active) setToast(error instanceof Error ? error.message : 'Không thể tải dữ liệu quầy.');
@@ -153,7 +155,7 @@ export function DashboardPage() {
     try {
       if (selectedTableId === null) return;
       updateData(await adjustOrderLine(selectedTableId, roundId, lineId, action, quantity, discountAmount, reason, note, approverPin));
-      setToast(action === 'void' ? 'Đã ghi nhận hủy món demo.' : 'Đã ghi nhận giảm giá demo.');
+      setToast(action === 'void' ? 'Đã ghi nhận hủy món.' : 'Đã ghi nhận giảm giá.');
     } catch (error) {
       setToast(error instanceof Error ? error.message : 'Không thể điều chỉnh món.');
     }

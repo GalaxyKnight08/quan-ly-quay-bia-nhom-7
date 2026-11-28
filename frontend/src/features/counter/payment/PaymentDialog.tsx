@@ -25,7 +25,7 @@ export function PaymentDialog({ table, user, onClose, onConfirm }: PaymentDialog
   const payable = Math.max(0, subtotal - discountValue);
   const transferValue = method === 'cash' ? 0 : method === 'transfer' ? payable : Number(transferAmount);
   const cashValue = method === 'transfer' ? 0 : Number(received);
-  const discountApproved = discountValue === 0 || user.role !== 'staff' || approverPin === '1234';
+  const discountApproved = discountValue === 0 || user.role !== 'staff' || approverPin.trim().length > 0;
   const canComplete = payable > 0 && transferValue <= payable && cashValue + transferValue >= payable && (transferValue === 0 || (transferConfirmed && Boolean(table.billNo))) && discountApproved;
   const change = Math.max(0, cashValue + transferValue - payable);
 
