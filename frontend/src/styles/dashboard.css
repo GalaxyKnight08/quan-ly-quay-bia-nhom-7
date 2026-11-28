@@ -329,6 +329,7 @@ tbody tr:hover { background: #fbfcfa; }
 .feature-breakdown div:last-child { border-bottom: 0; }
 .feature-breakdown strong { font-size: 11px; }
 .feature-note { margin: -10px 0 16px; padding: 11px 13px; border: 1px solid #f0ddb9; border-radius: 5px; background: #fffaf0; color: #80642f; font-size: 10px; line-height: 1.5; }
+.modal-body .feature-note { margin: 0; border-radius: 6px; font-size: 12px; }
 .feature-report-grid { margin-bottom: 17px; }
 .top-item-bars { display: flex; height: 190px; align-items: end; justify-content: space-around; gap: 9px; margin: 15px 18px 0; border-bottom: 1px solid var(--line); }
 .top-item-bars > div { display: flex; width: 7%; height: 100%; flex-direction: column; align-items: center; justify-content: end; gap: 5px; }

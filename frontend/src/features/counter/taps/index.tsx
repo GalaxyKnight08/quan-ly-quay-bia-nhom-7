@@ -25,7 +25,7 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
 
   useEffect(() => { void loadTaps(); }, [loadTaps]);
 
-  const canReplaceTap = (tap: TapInfo) => !tap.kegCode || tap.soldMl / (tap.capacityMl || 1) > 0.9;
+  const isBelowNinetyPercent = (tap: TapInfo) => Boolean(tap.kegCode) && tap.soldMl / (tap.capacityMl || 1) < 0.9;
 
   const openReplaceDialog = (tap: TapInfo) => {
     const matching = availableKegs.filter((keg) => !tap.beerName || keg.beerName === tap.beerName);
@@ -83,9 +83,9 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
     {confirmTap && <Modal title="Chọn keg thay mới" onClose={() => setConfirmTap(null)}>
       <div className="modal-body">
         <p><strong>{confirmTap.name}</strong> đang dùng {confirmTap.kegCode ?? 'chưa gắn keg'}. Chỉ hiển thị keg cùng loại bia còn trong kho.</p>
-        {!canReplaceTap(confirmTap) && (
-          <p className="form-error" role="alert">
-            Cảnh báo: Keg hiện tại mới dùng {Math.round((confirmTap.soldMl / (confirmTap.capacityMl || 1)) * 100)}%, chỉ được thay keg khi đã dùng trên 90%.
+        {isBelowNinetyPercent(confirmTap) && (
+          <p className="feature-note" role="alert">
+            Cảnh báo: Keg hiện tại mới dùng {Math.round((confirmTap.soldMl / (confirmTap.capacityMl || 1)) * 100)}% (chưa đủ 90%). Phần bia còn lại sẽ được tính là hao hụt — bấm "Xác nhận thay" nếu chắc chắn.
           </p>
         )}
         {availableForCurrentTap.length > 0
@@ -99,7 +99,7 @@ export function TapPage({ onToast }: { onToast: (message: string) => void }) {
       </div>
       <footer className="modal-footer">
         <button className="button-secondary" type="button" onClick={() => { setConfirmTap(null); setSelectedKegId(''); }}>Hủy</button>
-        <button className="button-primary" type="button" disabled={!selectedKegId || !canReplaceTap(confirmTap) || busy} onClick={() => { void replaceTap(); }}>Xác nhận thay</button>
+        <button className="button-primary" type="button" disabled={!selectedKegId || busy} onClick={() => { void replaceTap(); }}>Xác nhận thay</button>
       </footer>
     </Modal>}
   </main>;
